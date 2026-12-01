@@ -43,7 +43,8 @@ public sealed class AgentS3
             taskContextKey,
             enableReflection: enableReflection,
             temperature: temperature,
-            textOnly: textOnly);
+            textOnly: textOnly,
+            approve: hooks.RequestApprovalAsync);
     }
 
     /// <summary>
@@ -119,4 +120,7 @@ public interface IRunHooks
     Task OnRunStartedAsync(int displayWidth, int displayHeight, CancellationToken ct);
     void OnStepCompleted(int step, ActionResult result);
     void OnRunFinished(string reason);
+
+    /// <summary>Asks the user to allow a risky step. A host that cannot ask refuses.</summary>
+    Task<bool> RequestApprovalAsync(ApprovalRequest request, CancellationToken ct) => Task.FromResult(false);
 }

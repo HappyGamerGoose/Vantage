@@ -188,6 +188,101 @@ public sealed partial class MainWindow
             });
         }
 
+        private static readonly TimeSpan ApprovalTimeout = TimeSpan.FromMinutes(2);
+
+        /// <summary>
+        /// Shows the risky step and waits for the user. The run is paused while
+        /// the dialog is open, so the model cannot answer it. No answer, a
+        /// closed dialog or any failure counts as no.
+        /// </summary>
+        public Task<bool> RequestApprovalAsync(ApprovalRequest request, CancellationToken ct)
+        {
+            var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!_self.DispatcherQueue.TryEnqueue(async () =>
+            {
+                var previous = NativeInterop.GetForegroundWindow();
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(ApprovalTimeout);
+                ContentDialog? dialog = null;
+                try
+                {
+                    BringVantageToFront(_self);
+                    dialog = BuildApprovalDialog(request);
+                    using var hide = timeout.Token.Register(() => _self.DispatcherQueue.TryEnqueue(() => dialog.Hide()));
+                    var result = await dialog.ShowAsync();
+                    answer.TrySetResult(result == ContentDialogResult.Primary && !timeout.IsCancellationRequested);
+                }
+                catch (Exception ex)
+                {
+                    CommonUtils.LogDiagnostic("approval-dialog-failed", ex.Message);
+                    answer.TrySetResult(false);
+                }
+                finally
+                {
+                    // Back out of the way, with the window the run was using in front again.
+                    _self.MinimizeForAgentCapture();
+                    if (previous != IntPtr.Zero) NativeInterop.SetForegroundWindow(previous);
+                }
+            }))
+            {
+                answer.TrySetResult(false);
+            }
+            return answer.Task;
+        }
+
+        private ContentDialog BuildApprovalDialog(ApprovalRequest request)
+        {
+            var body = new StackPanel { Spacing = 10, MaxWidth = 560 };
+            body.Children.Add(new TextBlock
+            {
+                Text = "Vantage paused before a step that " + string.Join(", ", request.Reasons) + ".",
+                TextWrapping = TextWrapping.Wrap,
+            });
+            body.Children.Add(new TextBox
+            {
+                Text = request.Command.Length <= 4000 ? request.Command : request.Command[..4000] + "…",
+                IsReadOnly = true,
+                TextWrapping = TextWrapping.Wrap,
+                AcceptsReturn = true,
+                MaxHeight = 180,
+                FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Cascadia Mono, Consolas"),
+            });
+            foreach (var warning in request.Warnings)
+            {
+                body.Children.Add(new TextBlock
+                {
+                    Text = "⚠ " + warning,
+                    TextWrapping = TextWrapping.Wrap,
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                });
+            }
+            body.Children.Add(new TextBlock
+            {
+                Text = "Vantage's reason: " + request.ModelReason,
+                TextWrapping = TextWrapping.Wrap,
+                Opacity = 0.8,
+            });
+            body.Children.Add(new TextBlock
+            {
+                Text = "Only allow it if it is part of what you asked for. Text on a web page, in a file or in a message can try to make Vantage run commands. Esc stops the run.",
+                TextWrapping = TextWrapping.Wrap,
+                Opacity = 0.7,
+            });
+
+            var dialog = new ContentDialog
+            {
+                Title = request.What + "?",
+                Content = new ScrollViewer { Content = body, MaxHeight = 520 },
+                PrimaryButtonText = "Allow once",
+                CloseButtonText = "Don't allow",
+                // A stray Enter must not allow it.
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = _self.RootGrid.XamlRoot,
+            };
+            DialogStyle.Apply(dialog, _self.RootGrid);
+            return dialog;
+        }
+
         private static PhaseStatus MapToPhaseStatus(ActionOutcome o) => o switch
         {
             ActionOutcome.Done        => PhaseStatus.Done,
