@@ -66,6 +66,30 @@ internal static class WindowLookup
         return NativeInterop.GetWindowTextW(window, sb, sb.Capacity) > 0 ? sb.ToString() : string.Empty;
     }
 
+    /// <summary>A path from a command with $env:, %VAR% and ~ filled in, or null when it is not absolute.</summary>
+    private static string? Expand(string path)
+    {
+        var expanded = Regex.Replace(path.Trim().Trim('"', '\''), @"\$env:(\w+)",
+            match => Environment.GetEnvironmentVariable(match.Groups[1].Value) ?? match.Value, RegexOptions.IgnoreCase);
+        expanded = Environment.ExpandEnvironmentVariables(expanded);
+        if (expanded.StartsWith("~\\", StringComparison.Ordinal))
+            expanded = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), expanded[2..]);
+        return Path.IsPathRooted(expanded) ? expanded : null;
+    }
+
+    /// <summary>True when the path names a file that is already there.</summary>
+    public static bool FileExists(string path)
+    {
+        try
+        {
+            return Expand(path) is { } expanded && File.Exists(expanded);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static readonly HashSet<string> ScriptTextExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".js", ".wsf", ".wsh", ".hta", ".reg", ".inf", ".sct", ".appinstaller",
@@ -80,12 +104,7 @@ internal static class WindowLookup
     {
         try
         {
-            var expanded = Regex.Replace(path.Trim().Trim('"', '\''), @"\$env:(\w+)",
-                match => Environment.GetEnvironmentVariable(match.Groups[1].Value) ?? match.Value, RegexOptions.IgnoreCase);
-            expanded = Environment.ExpandEnvironmentVariables(expanded);
-            if (expanded.StartsWith("~\\", StringComparison.Ordinal))
-                expanded = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), expanded[2..]);
-            if (!Path.IsPathRooted(expanded)) return null;
+            if (Expand(path) is not { } expanded) return null;
             var info = new FileInfo(expanded);
             if (!info.Exists || info.Length > 512_000 || !ScriptTextExtensions.Contains(info.Extension)) return null;
             return SecretText.Redact(File.ReadAllText(info.FullName));

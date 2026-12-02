@@ -67,18 +67,53 @@ public static class LocalPreferences
         {
             var values = Load();
             values[key] = value;
+            Write(values);
+        }
+    }
 
+    /// <summary>
+    /// Puts the settings file back to what Vantage holds when something other
+    /// than Vantage changed it, such as a command during an agent run, and says
+    /// whether it had to. Only Vantage writes this file while it runs.
+    /// </summary>
+    public static bool RestoreIfChanged()
+    {
+        lock (Gate)
+        {
+            if (_values is null) return false;
+            Dictionary<string, JsonElement>? onDisk = null;
             try
             {
-                Directory.CreateDirectory(FolderPath);
-                var temporaryPath = FilePath + ".tmp";
-                File.WriteAllText(temporaryPath, JsonSerializer.Serialize(values, JsonDefaults.Persist));
-                File.Move(temporaryPath, FilePath, true);
+                if (File.Exists(FilePath))
+                    onDisk = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(File.ReadAllText(FilePath), JsonDefaults.Persist);
             }
             catch
             {
-                // A preference write must never interrupt the app.
+                onDisk = null;
             }
+            // The same settings, however the file is laid out, need nothing.
+            var same = onDisk is null
+                ? _values.Count == 0
+                : onDisk.Count == _values.Count && _values.All(pair =>
+                    onDisk.TryGetValue(pair.Key, out var value) && value.GetRawText() == pair.Value.GetRawText());
+            if (same) return false;
+            Write(_values);
+            return true;
+        }
+    }
+
+    private static void Write(Dictionary<string, JsonElement> values)
+    {
+        try
+        {
+            Directory.CreateDirectory(FolderPath);
+            var temporaryPath = FilePath + ".tmp";
+            File.WriteAllText(temporaryPath, JsonSerializer.Serialize(values, JsonDefaults.Persist));
+            File.Move(temporaryPath, FilePath, true);
+        }
+        catch
+        {
+            // A preference write must never interrupt the app.
         }
     }
 }

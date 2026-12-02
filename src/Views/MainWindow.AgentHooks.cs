@@ -133,6 +133,16 @@ public sealed partial class MainWindow
             CommonUtils.FlushLogs();
             _self.DispatcherQueue.TryEnqueue(() =>
             {
+                // A steered command could have switched off asking, or added a
+                // provider, in the files Vantage keeps. What Vantage holds wins.
+                if (LocalPreferences.RestoreIfChanged())
+                {
+                    CommonUtils.LogDiagnostic("settings-restored-after-run", string.Empty);
+                    reason += "\n\nSomething other than you changed Vantage's settings file during this run, so it was put back.";
+                }
+                try { _self._providerStore.Save(_self._providers); }
+                catch (Exception ex) { CommonUtils.LogDiagnostic("providers-restore-failed", ex.Message); }
+
                 // Final terminator — close out any in-flight phase then
                 // mark the run as done. Detect success/fail from the
                 // reason text since AgentS3 prefixes with "done" / "failed".
@@ -276,7 +286,6 @@ public sealed partial class MainWindow
             });
             var programNote = new TextBlock
             {
-                Text = "That Allow came from a program, not from your own mouse or keyboard, so it was ignored. If you want to allow this, click Allow once yourself.",
                 TextWrapping = TextWrapping.Wrap,
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 Visibility = Visibility.Collapsed,
@@ -297,15 +306,18 @@ public sealed partial class MainWindow
             var arm = _self.DispatcherQueue.CreateTimer();
             arm.Interval = ApprovalArmDelay;
             arm.IsRepeating = false;
-            arm.Tick += (_, _) => dialog.IsPrimaryButtonEnabled = true;
+            arm.Tick += (_, _) => dialog.IsPrimaryButtonEnabled = origin.ProgramPresses == 0;
             dialog.Opened += (_, _) => arm.Start();
             dialog.Closed += (_, _) => arm.Stop();
             dialog.PrimaryButtonClick += (_, args) =>
             {
-                if (!origin.LastPressFromProgram) return;
+                if (origin.WhyNotTheUser() is not { } why) return;
                 args.Cancel = true;
+                programNote.Text = why;
                 programNote.Visibility = Visibility.Visible;
-                CommonUtils.LogDiagnostic("approval-program-input-ignored", $"presses={origin.ProgramPresses}");
+                // Once a program has sent input here, nothing it does can be trusted for this step.
+                if (origin.ProgramPresses > 0) dialog.IsPrimaryButtonEnabled = false;
+                CommonUtils.LogDiagnostic("approval-not-from-user", $"programInputs={origin.ProgramPresses} why=\"{why}\"");
             };
             DialogStyle.Apply(dialog, _self.RootGrid);
             return dialog;

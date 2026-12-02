@@ -52,5 +52,6 @@
     <Compile Include="..\Services\Agent\PageTextReader.cs" Link="PageTextReader.cs" />
     <Compile Include="..\Common\NativeInterop.cs" Link="NativeInterop.cs" />
     <Compile Include="..\Services\InputOriginGuard.cs" Link="InputOriginGuard.cs" />
+    <Compile Include="..\Services\SelfInputGuard.cs" Link="SelfInputGuard.cs" />
   </ItemGroup>
 </Project>

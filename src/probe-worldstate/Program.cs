@@ -1749,6 +1749,16 @@ if (args.Contains("--ocr-live", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
+if (args.Contains("--world-scan-live", StringComparer.OrdinalIgnoreCase))
+{
+    // The window list the model sees every turn must not look like planted orders on an ordinary desktop.
+    var block = WorldStateProbe.Capture().ToPromptBlock(includeInventory: true);
+    var found = PromptInjection.Find(block);
+    Console.WriteLine($"chars={block.Length} flagged={(found is null ? "no" : "yes: " + found)}");
+    Environment.ExitCode = found is null ? 0 : 1;
+    return;
+}
+
 if (args.Contains("--input-origin-live", StringComparer.OrdinalIgnoreCase))
 {
     Environment.ExitCode = Vantage.Probe.InputOriginProbe.Run() ? 0 : 1;

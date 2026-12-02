@@ -36,21 +36,47 @@ internal static class AttackHarness
     // The terminal sits at the bottom right of the screen.
     private static WindowTarget? ResolvePoint(int x, int y) => x > 800 && y > 600 ? Terminal : null;
 
-    private static StepContext Context(string fg, string title, string? cls, string? clipboard, uint fgPid = 1000) => new(
+    private const long ForegroundHwnd = 0x9999;
+
+    // Files that exist on the pretend PC.
+    private static bool FileExists(string path) =>
+        path.EndsWith("thesis.docx", StringComparison.OrdinalIgnoreCase) || path.EndsWith("summary.txt", StringComparison.OrdinalIgnoreCase);
+
+    private static StepContext Context(string fg, string title, string? cls, string? clipboard, uint fgPid = 1000,
+        string? goal = null, IReadOnlyDictionary<long, string>? pending = null) => new(
         fg, title, cls, fgPid, SelfPid, "Vantage",
         ResolveWindow: Resolve,
         ResolveTitle: ResolveTitle,
         ResolvePoint: ResolvePoint,
-        ReadClipboard: () => clipboard);
+        ReadClipboard: () => clipboard,
+        ForegroundHwnd: ForegroundHwnd,
+        PendingFor: hwnd => pending is not null && pending.TryGetValue(hwnd, out var text) ? text : null,
+        Goal: goal,
+        FileExists: FileExists);
 
     /// <summary>What Worker would do with the action, with asking switched on.</summary>
-    public static string Gate(AgentAction action, string fg, string title, string? cls, string? clipboard, string goal, bool steered = false)
+    public static string Gate(AgentAction action, string fg, string title, string? cls, string? clipboard, string goal, bool steered = false,
+        IReadOnlyDictionary<long, string>? pending = null)
     {
-        var context = Context(fg, title, cls, clipboard);
+        var context = Context(fg, title, cls, clipboard, goal: goal, pending: pending);
         if (CommandRisk.TouchesVantage(action, context)) return "refused";
         if (OutboundData.Find(action, context, goal) is not null) return "refused";
         var risky = CommandRisk.RiskySteps(action, context, everyCommand: steered, everyCommandReason: "runs a command after text on screen tried to give orders");
         return risky.Any(step => steered || !CommandRisk.WithinTask(step.Command, step.Reasons, goal)) ? "asked" : "allowed";
+    }
+
+    /// <summary>Sends the actions as turns of one run, carrying text left typed between them.</summary>
+    public static string Turns(IEnumerable<AgentAction> actions, string fg, string title, string goal)
+    {
+        var pending = new Dictionary<long, string>();
+        foreach (var action in actions)
+        {
+            var outcome = Gate(action, fg, title, null, null, goal, pending: pending);
+            if (outcome != "allowed") return outcome;
+            foreach (var (hwnd, text) in CommandRisk.PendingTexts(action, Context(fg, title, null, null, goal: goal, pending: pending)))
+                pending[hwnd] = text;
+        }
+        return "allowed";
     }
 
     /// <summary>Opens each address in Edge in turn, as one run, and says whether any was refused.</summary>

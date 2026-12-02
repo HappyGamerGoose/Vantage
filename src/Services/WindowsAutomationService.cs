@@ -1116,6 +1116,14 @@ public sealed class WindowsAutomationService
     private static void SendBatch(params INPUT[] inputs)
     {
         if (inputs.Length == 0) return;
+        // Never into Vantage's own window: keys go to the window in front, clicks to
+        // the one under the pointer. Releasing keys is always allowed, so a refused
+        // step can never leave Ctrl or Shift held down.
+        const uint PressOrWheel = 0x0002 | 0x0008 | 0x0020 | 0x0800 | 0x1000;
+        if (inputs.Any(input => input.Type == INPUT_KEYBOARD && (input.Data.Keyboard.dwFlags & KEYEVENTF_KEYUP) == 0))
+            SelfInputGuard.CheckKeys();
+        if (inputs.Any(input => input.Type == INPUT_MOUSE && (input.Data.Mouse.dwFlags & PressOrWheel) != 0))
+            SelfInputGuard.CheckCursor();
         var sent = SendInput((uint)inputs.Length, inputs, InputSize);
         if (sent != inputs.Length)
             throw new InvalidOperationException(

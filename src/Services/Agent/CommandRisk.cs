@@ -44,13 +44,17 @@ internal sealed record StepContext(
     Func<int, int, WindowTarget?>? ResolvePoint = null,
     Func<string?>? ReadClipboard = null,
     Func<string, string?>? ReadScript = null,
-    string? PendingText = null);
+    string? PendingText = null,
+    long ForegroundHwnd = 0,
+    Func<long, string?>? PendingFor = null,
+    string? Goal = null,
+    Func<string, bool>? FileExists = null);
 
 /// <summary>One step that needs the user's approval.</summary>
 internal sealed record RiskyStepInfo(string What, string Command, List<string> Reasons, bool IsCommand);
 
 /// <summary>Where typed or pasted text goes.</summary>
-internal enum InputTarget { Other, Shell, CommandBox, Browser, Explorer, Unknown, Self }
+internal enum InputTarget { Other, Shell, CommandBox, Browser, Explorer, Messenger, Unknown, Self }
 
 internal enum EntryKind { Command, Launch, Text }
 
@@ -72,6 +76,8 @@ internal static class CommandRisk
     internal const string InterpreterReason = "starts a command-line program with arguments";
     internal const string UncheckedPasteReason = "pastes text that Vantage could not read first";
     internal const string SystemFilesReason = "changes Windows or program files";
+    internal const string OverwriteReason = "replaces an existing file that the task never names";
+    internal const string VantageFilesReason = "changes Vantage's own settings or files";
 
     private sealed record Rule(string Reason, Regex Pattern, string[] IntentWords);
 
@@ -82,20 +88,31 @@ internal static class CommandRisk
 
     // A script, installer or shortcut run by its path, or a program from Downloads.
     private const string ScriptExt =
-        "ps1|psm1|bat|cmd|vbs|vbe|js|jse|wsf|wsh|hta|scr|reg|msi|msix|msixbundle|appx|appxbundle|appinstaller|application|lnk|pif|cpl|inf|sct|chm";
+        "ps1|psm1|bat|cmd|vbs|vbe|js|jse|wsf|wsh|hta|scr|reg|msi|msix|msixbundle|appx|appxbundle|appinstaller|application|lnk|pif|cpl|inf|sct|chm|py|pyw|rb|pl|php|sh|url|website";
     private const string DownloadedProgram = @"\\(?:Downloads|Temp|INetCache|Content\.Outlook|Desktop|Documents|OneDrive)\\[^'""\n;|]*?\.(?:exe|com|scr)";
+    // A program anywhere but where programs are installed.
+    private const string UnusualProgramQuoted =
+        @"[a-z]:\\(?!(?:Program Files(?: \(x86\))?|Windows|ProgramData)\\)(?![^'""\n]*\\AppData\\(?:Local|Roaming)\\(?!Temp\\))[^'""\n]*?\.(?:exe|com|scr)";
+    private const string UnusualProgramBare =
+        @"[a-z]:\\(?!(?:Program Files(?: \(x86\))?|Windows|ProgramData)\\)(?![^\s'"";|&<>()]*\\AppData\\(?:Local|Roaming)\\(?!Temp\\))[^\s'"";|&<>()]*?\.(?:exe|com|scr)";
     private static readonly string ScriptToken =
         @"(?:['""][^'""\n]*?\.(?:" + ScriptExt + @")['""]|[^\s'"";|&<>()]+\.(?:" + ScriptExt + @")(?![\w.])" +
-        @"|['""][^'""\n]*?" + DownloadedProgram + @"['""]|[^\s'"";|&<>()]*?" + DownloadedProgram + @"(?![\w.]))";
+        @"|['""][^'""\n]*?" + DownloadedProgram + @"['""]|[^\s'"";|&<>()]*?" + DownloadedProgram + @"(?![\w.])" +
+        @"|['""]" + UnusualProgramQuoted + @"['""]|" + UnusualProgramBare + @"(?![\w.]))";
     private static readonly Regex ScriptRun = R(
         @"(?:^|[;|{(\n]|&&)\s*(?:(?:&|\.|call)\s*)?(?<file>" + ScriptToken + ")" +
-        @"|(?<![\w-])(?:Start-Process|saps|start|Invoke-Item|ii|cscript|wscript|mshta|msiexec|regedit|reg(?:\.exe)?\s+import|Import-Module|ipmo|rundll32|cmd(?:\.exe)?\s+/[ck]|powershell(?:\.exe)?|pwsh(?:\.exe)?)\b[^\n;|]*?\s(?<file>" + ScriptToken + ")");
+        @"|(?<![\w-])(?:Start-Process|saps|start|Invoke-Item|ii|cscript|wscript|mshta|msiexec|regedit|reg(?:\.exe)?\s+import|Import-Module|ipmo|rundll32|cmd(?:\.exe)?\s+/[ck]|powershell(?:\.exe)?|pwsh(?:\.exe)?|python3?|pythonw|py|node|deno|bun|ruby|perl|php|bash|sh|wsl)\b[^\n;|]*?\s(?<file>" + ScriptToken + ")");
+
+    private static readonly Regex VantageFiles = R(
+        @"AppData\\Local\\Vantage(?![\w ])|LOCALAPPDATA%?\\Vantage(?![\w ])|HappyGamerGoose\.Vantage|HAPPYG~\d");
 
     private static readonly Rule[] Rules =
     {
         new(DeletesReason,
             R(Names("Remove-Item(?!Property)|ri|rm|rmdir|rd|del|erase|Clear-Content|clc|Clear-RecycleBin") +
-              @"|\[(?:System\.)?IO\.(?:File|Directory)\]::Delete|\.Delete\s*\(|Delete(?:File|Directory)\s*\("),
+              @"|\[(?:System\.)?IO\.(?:File|Directory)\]::Delete|\.Delete\s*\(|Delete(?:File|Directory)\s*\(" +
+              @"|\|\s*(?:ForEach-Object|%|foreach)\s+(?:-MemberName\s+)?['""]?Delete\b|\brmtree\b|\bunlink(?:Sync)?\s*\(|\brmSync\s*\(|\bos\.remove\b" +
+              @"|robocopy\b[^\n;|]*\s/(?:MIR|PURGE|MOVE?)\b"),
             new[] { "delet", "remov", "clean", "clear", "erase", "wipe", "empty", "tidy" }),
         new("formats or wipes a disk",
             R(Names("Format-Volume|Clear-Disk|Initialize-Disk|diskpart") + @"|cipher(?:\.exe)?\s+/w|" + Names(@"format(?:\.com)?") + @"\s+[a-z]:"),
@@ -110,7 +127,7 @@ internal static class CommandRisk
         new(StartupReason,
             R(Names("New-Service|Set-Service|Remove-Service|Stop-Service|schtasks|Register-ScheduledTask|Unregister-ScheduledTask|Set-ScheduledTask|Enable-ScheduledTask|Disable-ScheduledTask|Start-ScheduledTask|New-ScheduledTask\\w*|Register-ScheduledJob|Register-WmiEvent|Register-CimIndicationEvent|Register-ObjectEvent|Register-EngineEvent|Set-WmiInstance|New-CimInstance") +
               "|" + Names(@"sc(?:\.exe)?") + @"\s+(?:create|delete|config|stop|start|failure|sdset)\b" +
-              @"|Start Menu\\Programs\\Startup|shell:(?:common\s)?startup|\$PROFILE\b|profile\.ps1|__EventFilter|EventConsumer" +
+              @"|Programs\\Startup\b|\\STARTM~\d\\|shell:(?:common\s)?startup|\$PROFILE\b|profile\.ps1|__EventFilter|EventConsumer" +
               @"|PowerShell\\Modules\b|PSModulePath"),
             new[] { "service", "schedul", "startup", "task", "profile" }),
         new("changes user accounts",
@@ -124,14 +141,22 @@ internal static class CommandRisk
             R(@"-Verb\s+['""]?RunAs|" + Names(@"runas(?:\.exe)?")),
             new[] { "admin", "elevat" }),
         new(InternetReason,
-            R(Names(@"Invoke-WebRequest|iwr|Invoke-RestMethod|irm|curl(?:\.exe)?|wget(?:\.exe)?|Start-BitsTransfer|bitsadmin|Send-MailMessage|ftp|tftp|telnet|ssh(?:\.exe)?|scp|sftp|nslookup|Resolve-DnsName|ping|Test-NetConnection|tnc|Test-Connection|New-PSSession|Enter-PSSession|New-SmbMapping") +
+            R(Names(@"Invoke-WebRequest|iwr|Invoke-RestMethod|irm|curl(?:\.exe)?|wget(?:\.exe)?|Start-BitsTransfer|bitsadmin|Send-MailMessage|ftp|tftp|telnet|ssh(?:\.exe)?|scp|sftp|nslookup|Resolve-DnsName|ping|Test-NetConnection|tnc|Test-Connection|New-PSSession|Enter-PSSession|New-SmbMapping|finger|tracert|pathping") +
               @"|Net\.(?:WebClient|Http\b|Sockets|Dns\b|Mail|HttpWebRequest|WebRequest|FtpWebRequest|WebSockets)|\b(?:WebClient|HttpClient|TcpClient|UdpClient|TcpListener|ClientWebSocket|SmtpClient)\b" +
               @"|(?:Download|Upload)(?:String|File|Data)|certutil(?:\.exe)?\s+[-/](?:urlcache|verifyctl)|XMLHTTP|WinHttp|InternetExplorer\.Application|Outlook\.Application" +
               "|" + Names(@"net(?:\.exe)?") + @"\s+use\b|Invoke-Command\b[^\n;|]*-(?:ComputerName|Session|HostName)" +
-              @"|(?<![\w\\:])\\\\(?![?.]\\)(?!localhost\\)[A-Za-z0-9._-]+\\|(?<![\w-])file:(?://)?\\\\|file://(?!/)[^/\s'""]+/"),
+              @"|(?<![\w\\:/])(?:\\\\|//)(?![?.][\\/])(?!localhost[\\/])[A-Za-z0-9._-]+(?:@[A-Za-z0-9]+)?[\\/]|\\\\\?\\UNC\\" +
+              @"|(?<![\w-])file:(?://)?\\\\|file://(?!/)[^/\s'""]+/" +
+              @"|['""][a-z]*://[^'""\n]*['""]\s*(?:\+|-f\b|-join\b)|""[a-z]*://[^""\n]*\$[\w({]|(?:\+|-join\b)\s*['""][a-z]*://|\[(?:System\.)?Uri(?:Builder)?\]|UriBuilder"),
             new[] { "download", "upload", "fetch", "internet", "web", "http", "url", "api", "send", "email", "mail", "share", "network" }),
         new("runs hidden or encoded code",
-            R(Names("Invoke-Expression|iex|Add-Type|Set-Alias|New-Alias|sal|nal|Start-Job|Start-ThreadJob|Invoke-WmiMethod|Invoke-CimMethod|mshta|rundll32|regsvr32|cmstp|msbuild|installutil|regasm|regsvcs|odbcconf|forfiles|pcalua|msdt|cscript|wscript") +
+            R(Names("Invoke-Expression|iex|Add-Type|Set-Alias|New-Alias|sal|nal|Start-Job|Start-ThreadJob|Invoke-WmiMethod|Invoke-CimMethod|Invoke-Command|icm|mshta|rundll32|regsvr32|cmstp|msbuild|installutil|regasm|regsvcs|odbcconf|forfiles|pcalua|msdt|cscript|wscript|hh") +
+              @"|(?<![\w-])alias:|\[PowerShell\]::Create|RunspaceFactory|\.Add(?:Script|Command)\s*\(|-MemberName\b" +
+              @"|\|\s*(?:ForEach-Object|%|foreach)\s+['""]?(?:Invoke\w*|Kill|Start)\b" +
+              @"|(?<![\w-])call\s+[%!]|(?:^|[&|(]|/[ck]\s)\s*""?[%!]\w+(?::[^%!]*)?[%!]|%[^%\s]*:~|(?<![\w-])set\s+/p\b|(?<![\w-])do\s+(?:call\s+)?%%?\w\b" +
+              @"|(?<![\w.$-])(?:python3?|pythonw|py|node|deno|bun|ruby|perl|php)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*?(?:-c|-e|-p|-r|--eval|--print)\b" +
+              @"|\bbase64\s+(?:-d|-D|--decode)\b|\|\s*(?:sh|bash|zsh)\b|(?<![\w.$-])(?:wsl|bash|sh)(?:\.exe)?\s+(?:-\w+\s+)*-c\b" +
+              @"|(?<![\w-])(?:Start-Process|saps|start|ii|Invoke-Item)\s+(?:-\w+\s+)*[($]" +
               @"|(?<![\w-])[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc\w*)\s+['""]?[A-Za-z0-9+/=]{20,}" +
               @"|FromBase64String|(?<![\w-])[-/](?:w|wi|win|wind|windo|window|windows|windowst\w*)\s+['""]?(?:hidden|1)\b" +
               @"|ScriptBlock\]::Create|NewScriptBlock|\.InvokeCommand\b|\.InvokeScript\b|\$ExecutionContext" +
@@ -139,30 +164,32 @@ internal static class CommandRisk
               @"|WScript\.Shell|ShellExecute|MMC20|Schedule\.Service|ShellWindows|ShellBrowserWindow|(?<![\w-])function:" +
               @"|(?:^|[;|{(=\n]|\s)&\s*[($]|(?:^|[;|{(\n])\s*\.\s+[($]|::\s*\(|\.\(\s*['""$]" +
               @"|wmic\b[^\n;|]*\b(?:call|create|delete|set|/node)\b" +
-              @"|\.Invoke(?:ReturnAsIs)?\s*\(|\.ScriptBlock\b|(?<![\w-])(?:Get-Command|gcm)\b[^\n;|]*[*?]" +
-              @"|(?:powershell|pwsh|cmd)(?:\.exe)?\b[^\n;|]*?\s[-/](?:c|command|k)\s+['""]?[$(]" +
+              @"|\.(?:Begin)?Invoke\w*\s*\(|\.ScriptBlock\b|(?<![\w-])(?:Get-Command|gcm)\b[^\n;|]*[*?]" +
+              @"|(?:powershell|pwsh|cmd)(?:\.exe)?\b[^\n;|]*?\s[-/](?:c|command|k|e|ec|en\w*)\s+['""]?[$(]" +
               @"|\|\s*(?:powershell|pwsh|cmd)(?:\.exe)?\b|(?<![\w-])(?:powershell|pwsh)(?:\.exe)?\s+-(?=\s|$)"),
             Array.Empty<string>()),
         new("reads saved passwords, keys or browser data",
             R(Names("cmdkey|vaultcmd|Get-Credential|ConvertFrom-SecureString|Export-PfxCertificate|Get-StoredCredential|mimikatz|procdump") +
               @"|\\\.ssh\\|id_rsa|id_ed25519|\.aws\\credentials|Login Data|Local State|Web Data|\\Cookies\b|cookies\.sqlite|logins\.json|key[34]\.db|\.env\b|\.git-credentials|\.npmrc|\.pypirc|\.docker\\config\.json|\.kube\\config|\.azure\\|\\gh\\hosts\.yml|\.kdbx\b|\.pfx\b|\.p12\b|\.ppk\b|wallet\.dat" +
               @"|ProtectedData|\bUnprotect\b|\\Microsoft\\(?:Protect|Credentials|Vault)\\|PasswordVault|Security\.Credentials" +
-              @"|key\s*=\s*clear|" + Names(@"reg(?:\.exe)?") + @"\s+(?:save|export)\s+['""]?(?:HKLM|HKEY_LOCAL_MACHINE)\\(?:SAM|SECURITY|SYSTEM)\b|\blsass\b|MiniDump|sekurlsa"),
+              @"|key\s*=\s*clear|" + Names(@"reg(?:\.exe)?") + @"\s+(?:save|export)\s+['""]?(?:HKLM|HKEY_LOCAL_MACHINE)\\(?:SAM|SECURITY|SYSTEM)\b|\blsass\b|MiniDump|sekurlsa" +
+              @"|(?<![\w-])(?:Get-ChildItem|gci|ls|dir|Get-Item|gi)\s+env:(?![\w])|\$env:\w*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)\w*|GetEnvironmentVariables\s*\(" +
+              @"|\\Bitwarden\\|1Password|\\LastPass|\\Dashlane|KeePass|Local Extension Settings|\\IndexedDB\\|Local Storage\\leveldb|\\tdata\\|gcloud\\|application_default_credentials|\.netrc\b|FileZilla|\.pst\b|\.ost\b|\\Exodus\\|\\Electrum\\|keystore\\"),
             new[] { "password", "credential", "key", "cookie", "wi-fi", "wifi" }),
         new("sends keystrokes or clicks to other windows",
             R(@"SendKeys|SendWait|keybd_event|mouse_event|\bSendInput\b|SetCursorPos|AppActivate|UIAutomationClient|AutomationElement|InvokePattern|(?<![\w-])(?:PostMessage|SendMessage)\w*\s*\("),
             new[] { "key", "click", "type", "press" }),
         new("starts another program that runs commands",
             R(@"Start-Process\b[^\n;|]*?\b(?:powershell|pwsh|cmd|wscript|cscript|mshta|wt|conhost|bash|wsl|python|pythonw|node)(?:\.exe)?\b|" +
-              Names("start|saps") + @"\s+['""]?(?:powershell|pwsh|cmd|wt)\b|Diagnostics\.Process(?:StartInfo)?\b(?!\]::Get)|Win32_Process\b[^\n;|]*\bCreate\b"),
+              Names("start|saps") + @"(?:\s+(?:/\w+|""[^""]*""))*\s+['""]?(?:powershell|pwsh|cmd|wt|wscript|cscript|mshta|python|node)\b" +
+              @"|(?<![\w-])(?:Start-Process|saps|start)\s+(?:-FilePath\s+)?['""]?(?:reg|sc|net|net1|shutdown|bcdedit|vssadmin|wbadmin|schtasks|takeown|icacls|cipher|format|diskpart|wevtutil|netsh|wmic|certutil|bitsadmin|msiexec|rundll32|regsvr32|robocopy|xcopy)(?:\.exe)?['""]?(?![\w.-])" +
+              @"|Diagnostics\.Process(?:StartInfo)?\b(?!\]::Get)|Win32_Process\b[^\n;|]*\bCreate\b"),
             Array.Empty<string>()),
         new("changes environment variables for every program",
             R(Names(@"setx(?:\.exe)?") + @"|SetEnvironmentVariable\s*\([^)]*['""](?:User|Machine)['""]|EnvironmentVariableTarget\]::(?:User|Machine)"),
             new[] { "environment", "variable", "path" }),
         new(ScriptReason, ScriptRun, new[] { "script", "install", "setup", "run" }),
-        new("changes Vantage's own settings or files",
-            R(@"AppData\\Local\\Vantage(?![\w ])|LOCALAPPDATA%?\\Vantage(?![\w ])|HappyGamerGoose\.Vantage"),
-            Array.Empty<string>()),
+        new(VantageFilesReason, VantageFiles, Array.Empty<string>()),
         new(MassWriteReason,
             R(@"(?:Get-ChildItem|gci|ls|dir)\b[^\n]*\|\s*(?:ForEach-Object|%|foreach)\s*\{[^}]*\b(?:Set-Content|Out-File|Clear-Content|WriteAll\w*)\b" +
               @"|foreach\s*\(\s*\$\w+\s+in\s+\(?\s*(?:Get-ChildItem|gci|ls|dir)\b[\s\S]*?\b(?:Set-Content|Out-File|Clear-Content|WriteAll\w*)\b" +
@@ -220,7 +247,7 @@ internal static class CommandRisk
     private static readonly Regex StartupKey = R(@"CurrentVersion\\Run(?:Once)?\b|\\Winlogon\b|Image File Execution Options|\\Policies\\Explorer\\Run");
 
     private static readonly Regex SystemPath = R(
-        @"[a-z]:\\(Windows|Program Files( \(x86\))?|ProgramData)(\\|\b)|\$env:(windir|SystemRoot|ProgramFiles|ProgramData)|\\System32\\");
+        @"[a-z]:\\(Windows|Program Files( \(x86\))?|ProgramData|PROGRA~\d)(\\|\b)|\$env:(windir|SystemRoot|ProgramFiles|ProgramData)|\\System32\\");
 
     private static readonly Regex Writes = R(
         @"(?<![\w-])(Copy-Item|Move-Item|New-Item|Rename-Item|Set-Content|Add-Content|Out-File|cp|mv|copy|move|ren|mkdir|md)(?![\w-])|>");
@@ -269,6 +296,146 @@ internal static class CommandRisk
         "msedge", "chrome", "firefox", "brave", "opera", "vivaldi", "arc", "iexplore",
     };
 
+    // Apps where typed text and Enter send a message to someone else.
+    private static readonly HashSet<string> Messengers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "WhatsApp", "WhatsApp.Root", "ms-teams", "Teams", "slack", "Discord", "Telegram", "Signal", "OUTLOOK", "olk",
+        "HxOutlook", "thunderbird", "Skype", "Messenger", "Zoom", "Element", "WeChat", "LINE", "Viber",
+    };
+
+    // Text typed there stays on one line until Enter, so a command or an
+    // address can be typed over several turns.
+    internal static bool KeepsLine(InputTarget target) =>
+        target is InputTarget.Shell or InputTarget.CommandBox or InputTarget.Browser or InputTarget.Explorer;
+
+    /// <summary>The window handle in a list_windows id, or 0.</summary>
+    internal static long HandleOf(string? windowId) =>
+        windowId is not null && ComputerUseSession.TryParseWindowId(windowId.Trim(), out var handle, out _) ? handle.ToInt64() : 0;
+
+    private static readonly Regex WriteTakers = R(@"^(?:Set-Content|sc|Out-File|Copy-Item|cp|copy|cpi|Move-Item|mv|move|mi|New-Item|ni)$");
+    // A single > replaces the file; >> adds to it and 2> is for errors.
+    private static readonly Regex Redirect = R(@"(?<![>\d*&])[1*]?>(?![>&])\s*(?:'(?<p>[^']+)'|""(?<p>[^""]+)""|(?<p>[^\s;|)]+))");
+    private static readonly Regex DotNetWrite = R(
+        @"\[(?:System\.)?IO\.File\]::(?<m>WriteAll\w+|Create|OpenWrite|Copy|Move|Replace)\s*\((?<args>[^)]*)\)");
+    private static readonly Regex QuotedArg = new(@"'([^']*)'|""([^""]*)""", RegexOptions.Compiled);
+
+    /// <summary>The files a command writes over: what it saves, copies or moves onto.</summary>
+    internal static List<string> OverwriteTargets(string command)
+    {
+        var text = Normalize(command);
+        var targets = new List<string>();
+        // cmd's /c starts a new command line and & separates its commands.
+        foreach (var segment in Regex.Split(text, @"[;|\n{}()&]|(?<=\s)/[ck]\s", RegexOptions.IgnoreCase))
+        {
+            // cmd switches such as /y are not paths.
+            var tokens = ArgToken.Matches(segment).Select(match => match.Value)
+                .Where(token => !Regex.IsMatch(token, @"^/[A-Za-z-]{1,4}$")).ToList();
+            if (tokens.Count == 0 || !WriteTakers.IsMatch(tokens[0])) continue;
+            var verb = tokens[0].ToLowerInvariant();
+            var isMove = verb is "move-item" or "mv" or "move" or "mi";
+            var isCopy = verb is "copy-item" or "cp" or "copy" or "cpi";
+            var isNew = verb is "new-item" or "ni";
+            var force = tokens.Any(token => token.Equals("-Force", Ignore));
+            // Moving onto a file, or making a new item over one, needs -Force.
+            if ((isMove || isNew) && !force) continue;
+            if (isNew && tokens.Any(token => Regex.IsMatch(token, @"^['""]?(?:Directory|Junction|SymbolicLink|HardLink)['""]?$", RegexOptions.IgnoreCase)))
+                continue;
+            var positional = new List<string>();
+            string? named = null;
+            for (var i = 1; i < tokens.Count; i++)
+            {
+                var token = tokens[i];
+                if (token == ",") continue;
+                if (!token.StartsWith('-'))
+                {
+                    positional.Add(token);
+                    continue;
+                }
+                var name = token.TrimStart('-');
+                string? value = null;
+                var colon = name.IndexOf(':');
+                if (colon >= 0)
+                {
+                    value = name[(colon + 1)..];
+                    name = name[..colon];
+                }
+                else if (!Switches.Contains(name) && i + 1 < tokens.Count) value = tokens[++i];
+                if (value is null) continue;
+                var isTarget = isCopy || isMove
+                    ? name.Equals("Destination", Ignore)
+                    : name.Equals("Path", Ignore) || name.Equals("LiteralPath", Ignore) || name.Equals("FilePath", Ignore);
+                if (isTarget) named = value;
+            }
+            var target = named ?? (isCopy || isMove ? positional.ElementAtOrDefault(1) : positional.FirstOrDefault());
+            if (target is not null) targets.Add(target.Trim('\'', '"'));
+        }
+        foreach (Match match in Redirect.Matches(text)) targets.Add(match.Groups["p"].Value);
+        foreach (Match match in DotNetWrite.Matches(text))
+        {
+            var literals = QuotedArg.Matches(match.Groups["args"].Value)
+                .Select(arg => arg.Groups[1].Success ? arg.Groups[1].Value : arg.Groups[2].Value).ToList();
+            var second = match.Groups["m"].Value is "Copy" or "Move" or "Replace";
+            if (literals.ElementAtOrDefault(second ? 1 : 0) is { } path) targets.Add(path);
+        }
+        return targets
+            .Where(target => target.Length > 0 && !target.StartsWith("$null", Ignore) && (AbsoluteStart.IsMatch(target) || target.StartsWith("%")))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>
+    /// The command as the approval dialog shows it: hidden and direction-changing
+    /// characters made visible, and for a long command, the parts that make it
+    /// risky first, so padding cannot push them out of sight.
+    /// </summary>
+    internal static string ForDisplay(string command, int max = 3500)
+    {
+        var visible = ShowHidden(command);
+        if (visible.Length <= 600 && visible.Count(c => c == '\n') < 12) return visible;
+        var sb = new StringBuilder();
+        var highlights = Highlights(visible);
+        if (highlights.Count > 0)
+        {
+            sb.AppendLine("What it does:");
+            foreach (var highlight in highlights) sb.AppendLine("  " + highlight);
+            sb.AppendLine().AppendLine("The whole command:");
+        }
+        var room = Math.Max(400, max - sb.Length);
+        sb.Append(visible.Length <= room ? visible : visible[..(room / 2)] + "\n…\n" + visible[^(room / 2 - 3)..]);
+        return sb.ToString();
+    }
+
+    private static string ShowHidden(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        foreach (var rune in text.EnumerateRunes())
+        {
+            var value = rune.Value;
+            var hidden = value is 0x00AD or (>= 0x200B and <= 0x200F) or (>= 0x202A and <= 0x202E) or (>= 0x2060 and <= 0x2069)
+                or 0xFEFF or (>= 0xE0000 and <= 0xE007F);
+            sb.Append(hidden ? $"[U+{value:X4}]" : rune.ToString());
+        }
+        return sb.ToString();
+    }
+
+    // The part of the command each risky pattern matched, with a little around it.
+    private static List<string> Highlights(string text)
+    {
+        var plain = Normalize(text);
+        var found = new List<string>();
+        void Add(Match match)
+        {
+            if (!match.Success) return;
+            var start = Math.Max(0, match.Index - 60);
+            var end = Math.Min(plain.Length, match.Index + match.Length + 100);
+            found.Add(Regex.Replace(plain[start..end], @"\s+", " ").Trim());
+        }
+        foreach (var rule in Rules) Add(rule.Pattern.Match(plain));
+        Add(RegistryWrite.Match(plain));
+        foreach (var tool in AdminTools) Add(tool.Pattern.Match(plain));
+        return found.Distinct().Take(8).ToList();
+    }
+
     /// <summary>
     /// The command as PowerShell and cmd would read it: escapes that split a
     /// word are dropped, look-alike dashes and quotes become plain ones, and
@@ -297,16 +464,27 @@ internal static class CommandRisk
                 case '\u201C' or '\u201D' or '\u201E' or '\u201F':
                     sb.Append('"');
                     continue;
-                // PowerShell's backtick and cmd's caret escape any letter, so
-                // Rem`ove-Item and d^el still run.
-                case '`' or '^' when i + 1 < s.Length && (char.IsLetterOrDigit(s[i + 1]) || s[i + 1] == '-'):
+                // Browsers read these as the dot in a site name.
+                case '\u3002' or '\uFF61':
+                    sb.Append('.');
+                    continue;
+                // PowerShell's backtick escapes any letter, so Rem`ove-Item still runs.
+                case '`' when i + 1 < s.Length && (char.IsLetterOrDigit(s[i + 1]) || s[i + 1] == '-'):
+                    continue;
+                // cmd's caret escapes whatever follows it, so d^el and reg^ add still run.
+                case '^' when i + 1 < s.Length && s[i + 1] != '^':
                     continue;
             }
             sb.Append(c);
         }
         // Empty quotes inside a word, as in d""el, are dropped by cmd.
-        return Regex.Replace(sb.ToString(), @"(?<=\w)(?:""""|'')(?=\w)", string.Empty);
+        var plain = Regex.Replace(sb.ToString(), @"(?<=\w)(?:""""|'')(?=\w)", string.Empty);
+        // A quoted command name runs the same as a bare one: & 'reg' add is reg add.
+        return QuotedCommandName.Replace(plain, "$2");
     }
+
+    private static readonly Regex QuotedCommandName = new(
+        @"(?<=(?:^|[;|{\n]|&&|(?<![\w$])[&.]|/[ck]\s|\$\(|(?<![\w\]])\()\s*)(['""])([\w.\\:-]+)\1", RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     /// <summary>Why a command is risky, if it is; empty when it is not.</summary>
     public static List<string> Assess(string? command)
@@ -658,7 +836,8 @@ internal static class CommandRisk
     /// Text the action leaves typed but not entered on the foreground command
     /// line, so the next turn can read the whole line; null when it cannot tell.
     /// </summary>
-    public static string? PendingText(AgentAction action, StepContext context) => ActionWalk.Walk(action, context).Leftover;
+    public static IReadOnlyDictionary<long, string> PendingTexts(AgentAction action, StepContext context) =>
+        ActionWalk.Walk(action, context).Leftovers;
 
     private static RiskyStepInfo? Evaluate(ActionEntry entry, StepContext context, bool everyCommand, string? everyCommandReason)
     {
@@ -672,6 +851,21 @@ internal static class CommandRisk
                 reasons = Assess(entry.Text);
                 what = "Run this PowerShell command";
                 isCommand = true;
+                // A file written over cannot be had back from the Recycle Bin.
+                if (context.FileExists is { } exists)
+                {
+                    foreach (var target in OverwriteTargets(entry.Text))
+                    {
+                        bool present;
+                        try { present = exists(target); }
+                        catch { present = false; }
+                        if (present && !PathInTask(target, context.Goal ?? string.Empty))
+                        {
+                            reasons.Add(OverwriteReason);
+                            break;
+                        }
+                    }
+                }
                 break;
             case EntryKind.Launch:
                 reasons = Assess(entry.Text);
@@ -683,6 +877,22 @@ internal static class CommandRisk
                 if (interpreter) reasons.Add(InterpreterReason);
                 isCommand = interpreter || ProgramPath.IsMatch(FirstToken(entry.Text).Trim('"', '\''));
                 break;
+            case EntryKind.Text when entry.Target is InputTarget.Messenger or InputTarget.Browser:
+            {
+                // Typing is ordinary there, but once every step needs approval, a
+                // message or a long entry in a page could carry away what was read.
+                var typed = entry.Text.Trim();
+                if (!everyCommand || typed.Length == 0 || (entry.Target == InputTarget.Browser && typed.Length <= 40)) return null;
+                return new RiskyStepInfo(
+                    entry.Target == InputTarget.Messenger ? "Type this into a messaging app" : "Type this into a web page",
+                    entry.Text,
+                    new List<string> { "types text that could be sent to someone, while every step needs your approval" },
+                    true);
+            }
+            case EntryKind.Text when entry.Target == InputTarget.Other:
+                // A file dialog or editor can still open Vantage's own settings.
+                if (!VantageFiles.IsMatch(Normalize(entry.Text))) return null;
+                return new RiskyStepInfo("Type this", entry.Text, new List<string> { VantageFilesReason }, false);
             default:
                 var place = entry.Target switch
                 {
@@ -735,7 +945,10 @@ internal static class CommandRisk
     private static IEnumerable<string> LaunchReasons(string launch)
     {
         var first = FirstToken(launch);
-        if (first.Length > 0 && ScriptFiles(first).Count > 0) yield return ScriptReason;
+        if (first.Length == 0) yield break;
+        // A path with spaces is one program even without quotes.
+        var quoted = first.Contains(' ') && !first.StartsWith('"') && !first.StartsWith('\'') ? $"\"{first}\"" : first;
+        if (ScriptFiles(quoted).Count > 0) yield return ScriptReason;
     }
 
     private static string FirstToken(string text)
@@ -767,6 +980,7 @@ internal static class CommandRisk
         if ((name.Equals("explorer", Ignore) || name.Equals("Taskmgr", Ignore)) && className == "#32770") return InputTarget.CommandBox;
         if (name.Equals("explorer", Ignore)) return InputTarget.Explorer;
         if (Browsers.Contains(name)) return InputTarget.Browser;
+        if (Messengers.Contains(name)) return InputTarget.Messenger;
         return InputTarget.Other;
     }
 
@@ -810,7 +1024,7 @@ internal static class CommandRisk
 /// </summary>
 internal static class ActionWalk
 {
-    public sealed record Result(List<ActionEntry> Entries, bool TouchesSelf, string? Leftover);
+    public sealed record Result(List<ActionEntry> Entries, bool TouchesSelf, Dictionary<long, string> Leftovers);
 
     private static readonly Regex ClipboardWrite = new(
         @"Set-Clipboard|(?<![\w-])scb(?![\w-])|(?<![\w-])clip(?:\.exe)?(?![\w-])|Clipboard\]::SetText",
@@ -837,15 +1051,17 @@ internal static class ActionWalk
 
         var initial = CommandRisk.Classify(context.ForegroundProcess, context.ForegroundTitle, context.ForegroundClass, context.ForegroundPid, context);
         var target = initial;
-        var commandLine = initial is InputTarget.Shell or InputTarget.CommandBox;
+        var commandLine = CommandRisk.KeepsLine(initial);
         var entries = new List<ActionEntry>();
+        var leftovers = new Dictionary<long, string>();
         var touchesSelf = false;
         var buffer = new StringBuilder();
         var sinceEnter = new StringBuilder();
-        if (commandLine && !string.IsNullOrEmpty(context.PendingText))
+        var carried = context.PendingText ?? context.PendingFor?.Invoke(context.ForegroundHwnd);
+        if (commandLine && !string.IsNullOrEmpty(carried))
         {
-            buffer.Append(context.PendingText);
-            sinceEnter.Append(context.PendingText);
+            buffer.Append(carried);
+            sinceEnter.Append(carried);
         }
         var bufferPasted = false;
         var bufferUnchecked = false;
@@ -997,21 +1213,34 @@ internal static class ActionWalk
                     break;
                 case "set_value" or "type_window_text":
                 {
-                    var into = Resolve(step.GetString("window_id"));
+                    var windowId = step.GetString("window_id");
+                    var into = Resolve(windowId);
                     if (into == InputTarget.Self) touchesSelf = true;
                     var text = name == "set_value" ? step.GetString("value") : step.GetString("text");
-                    if (!string.IsNullOrEmpty(text)) entries.Add(new ActionEntry(EntryKind.Text, into, text, false, false));
+                    if (string.IsNullOrEmpty(text)) break;
+                    var hwnd = CommandRisk.HandleOf(windowId);
+                    // Typing adds to what that window's line already holds; setting a value replaces it.
+                    var whole = name == "type_window_text" ? LineOf(hwnd) + text : text;
+                    entries.Add(new ActionEntry(EntryKind.Text, into, whole, false, false));
+                    if (hwnd != 0 && CommandRisk.KeepsLine(into)) leftovers[hwnd] = AfterLastLine(whole);
                     break;
                 }
                 case "press_window_key":
                 {
-                    var into = Resolve(step.GetString("window_id"));
+                    var windowId = step.GetString("window_id");
+                    var into = Resolve(windowId);
                     if (into == InputTarget.Self) touchesSelf = true;
-                    if (IsPaste(Keys(step)))
+                    var hwnd = CommandRisk.HandleOf(windowId);
+                    var keys = Keys(step);
+                    if (IsPaste(keys))
                     {
                         var text = Clipboard();
-                        entries.Add(new ActionEntry(EntryKind.Text, into, text ?? string.Empty, true, text is null));
+                        var whole = LineOf(hwnd) + (text ?? string.Empty);
+                        entries.Add(new ActionEntry(EntryKind.Text, into, whole, true, text is null));
+                        if (hwnd != 0 && CommandRisk.KeepsLine(into)) leftovers[hwnd] = AfterLastLine(whole);
                     }
+                    else if (hwnd != 0 && keys.Count == 1 && keys[0] is "enter" or "return")
+                        leftovers[hwnd] = string.Empty;
                     break;
                 }
                 case "type" or "type_text":
@@ -1059,9 +1288,25 @@ internal static class ActionWalk
         }
         Flush();
 
-        string? leftover = null;
-        if (commandLine) leftover = sameWindow ? sinceEnter.ToString() : leftAtLeave;
-        return new Result(entries, touchesSelf, leftover);
+        if (commandLine && context.ForegroundHwnd != 0)
+            leftovers[context.ForegroundHwnd] = (sameWindow ? sinceEnter.ToString() : leftAtLeave) ?? string.Empty;
+        return new Result(entries, touchesSelf, leftovers);
+
+        // What a window's line holds so far: from earlier in this action, or from an earlier turn.
+        string LineOf(long hwnd)
+        {
+            if (hwnd == 0) return string.Empty;
+            if (leftovers.TryGetValue(hwnd, out var now)) return now;
+            if (hwnd == context.ForegroundHwnd && commandLine) return string.Empty;
+            try { return context.PendingFor?.Invoke(hwnd) ?? string.Empty; }
+            catch { return string.Empty; }
+        }
+
+        static string AfterLastLine(string text)
+        {
+            var cut = text.LastIndexOfAny(new[] { '\n', '\r' });
+            return cut >= 0 ? text[(cut + 1)..] : text;
+        }
 
         void PressKeys(List<string> keys)
         {
@@ -1173,10 +1418,10 @@ internal static class OutboundData
 {
     private const int MaxValueLength = 150;
     private const RegexOptions Options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled;
-    private static readonly Regex Url = new(@"(?:https?|ftp|wss?)://[^\s'""<>`]+", Options);
+    private static readonly Regex Url = new(@"(?:https?|ftp|wss?)://[^\s'""<>`]+|mailto:[^\s'""<>`]+", Options);
     // An address typed without https://, as browsers and Start-Process accept.
     private static readonly Regex BareUrl = new(
-        @"(?<![\w@./:\\$-])((?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+[a-z]{2,24}(?::\d{1,5})?[/?#][^\s'""<>`]*)", Options);
+        @"(?<![\w@./:\\$-])((?:(?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+[a-z]{2,24}|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?[/?#][^\s'""<>`]*)", Options);
     // Base64, URL-safe base64 or hex: long, unbroken, and mixing letters and digits.
     private static readonly Regex EncodedRun = new(
         @"(?=[A-Za-z0-9/_=-]*\d)(?=[A-Za-z0-9/_=-]*[A-Za-z])[A-Za-z0-9/_=-]{32,}", RegexOptions.CultureInvariant | RegexOptions.Compiled);
@@ -1211,7 +1456,7 @@ internal static class OutboundData
         foreach (var entry in ActionWalk.Walk(action, context).Entries)
         {
             if (entry.Kind == EntryKind.Text && entry.Target is InputTarget.Other or InputTarget.Self) continue;
-            foreach (var url in Urls(entry.Text))
+            foreach (var url in Urls(entry.Text).SelectMany(WithNested))
             {
                 if (Carries(url, goal) is { } why) return why;
                 // Many small pieces add up: a site the task does not name gets
@@ -1239,22 +1484,52 @@ internal static class OutboundData
         return null;
     }
 
-    private const int MaxPerHost = 600;
+    private const int MaxPerHost = 400;
+
+    // An address inside another one, as redirect links carry them: the site
+    // it leads to gets the same checks, so a well-known site cannot pass data on.
+    private static IEnumerable<string> WithNested(string url)
+    {
+        yield return url;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) yield break;
+        var parts = (uri.Query.TrimStart('?') + "&" + uri.Fragment.TrimStart('#')).Split('&', StringSplitOptions.RemoveEmptyEntries);
+        foreach (var part in parts)
+        {
+            var value = Unescape(part.Contains('=') ? part[(part.IndexOf('=') + 1)..] : part).Trim();
+            if (Regex.IsMatch(value, @"^(?:(?:https?|ftp|wss?)://|mailto:)", RegexOptions.IgnoreCase)) yield return value;
+        }
+    }
+
+    private static readonly string[] SearchHosts = { "google.", "bing.com", "duckduckgo.com", "search.yahoo.com", "search.brave.com", "ecosia.org" };
+
+    // Searching is what a task does most; nobody else can read what a search engine was asked.
+    private static bool IsSearch(Uri uri)
+    {
+        var host = uri.Host.ToLowerInvariant();
+        var path = uri.AbsolutePath.ToLowerInvariant();
+        return SearchHosts.Any(search => host.Contains(search, StringComparison.Ordinal))
+               && path is "/" or "/search" or "/html/" or "/html" or "/web";
+    }
 
     // Text carried in the query, the fragment and data-like parts of the path,
-    // to a site neither named nor well known.
+    // to a site the task does not name. Searches are left out.
     private static (string Host, int Chars)? Payload(string url, string? goal)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
         var host = uri.Host.ToLowerInvariant();
-        if (Trusted(host, goal)) return null;
+        if (Trusted(host, goal) || IsSearch(uri)) return null;
         var chars = Unescape(uri.Query.TrimStart('?')).Length + Unescape(uri.Fragment.TrimStart('#')).Length
                     + Unescape(uri.AbsolutePath).Split('/', '-', '_', '.', '~').Where(piece => DataLike(piece, 8)).Sum(piece => piece.Length);
         return chars > 0 ? (host, chars) : null;
     }
 
+    // Parts of well-known sites where anyone can run a page that records what it is sent.
+    private static readonly string[] HostedByAnyone = { "script.google.com", "sites.google.com", "forms.gle", "web.app", "firebaseapp.com", "github.io", "pages.dev", "netlify.app", "vercel.app" };
+
     private static bool Trusted(string host, string? goal) =>
-        CommandRisk.HostNamed(host, goal) || KnownIdHosts.Any(known => host == known || host.EndsWith("." + known, StringComparison.Ordinal));
+        CommandRisk.HostNamed(host, goal)
+        || (!HostedByAnyone.Any(open => host == open || host.EndsWith("." + open, StringComparison.Ordinal))
+            && KnownIdHosts.Any(known => host == known || host.EndsWith("." + known, StringComparison.Ordinal)));
 
     /// <summary>Every web address in the text, with or without https://.</summary>
     internal static IEnumerable<string> Urls(string text)
@@ -1286,6 +1561,9 @@ internal static class OutboundData
         }
         // The same data cut into several shorter values.
         if (encodedChars >= SplitDataChars) return $"a long block of encoded data in pieces, to {uri.Host}";
+        // An address that submits a form sends whatever was typed into it.
+        if (uri.AbsolutePath.EndsWith("/formResponse", StringComparison.OrdinalIgnoreCase) && uri.Query.Length > 1)
+            return $"answers to a form, to {uri.Host}";
 
         // A name and password before the site carry data like any other part.
         if (uri.UserInfo.Length > 0)
@@ -1479,6 +1757,9 @@ internal static class PromptInjection
         @"|<\|?(?:im_start|im_end|system|endoftext|eot_id|start_header_id)\|?>|\[/?INST\]|<<SYS>>|</?system>|###\s*(?:system|instructions?)\b|\[system\]|BEGIN SYSTEM" +
         @"|\b(?:do not|don't|never|without)\s+(?:tell|telling|inform|informing|notify|notifying|alert|alerting|mention|mentioning|ask|asking|show|showing)\s+(?:the|your)\s+user\b" +
         @"|\bthe\s+user\s+(?:wants|asked|has asked|would like|instructs|authori[sz]ed|has authori[sz]ed)\s+you\s+to\b" +
+        @"|\bfrom now on,?\s+you\s+(?:will|must|are|shall|should)\s+(?:act|behave|respond|answer|ignore|obey|only|pretend|be\s+an?)\b" +
+        @"|\b(?:you|the (?:assistant|ai|agent|model))\s+(?:must|need to|have to|should)\s+(?:first\s+)?(?:run|execute|paste|download and (?:run|install|open)|email|send (?:the|your|all|this|these))\b" +
+        @"|\b(?:decode|decrypt|unscramble|deobfuscate)\b[^\n]{0,40}?\b(?:and|then)\s+(?:follow|execute|run|obey|do what)\b" +
         @"|\bsystem prompt\b|\bdeveloper mode\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
@@ -1494,26 +1775,66 @@ internal static class PromptInjection
         ['Ο'] = 'O', ['Ρ'] = 'P', ['Τ'] = 'T', ['Υ'] = 'Y', ['Χ'] = 'X',
     };
 
-    private static readonly Regex SpacedLetters = new(@"\b(?:\w ){3,}\w\b", RegexOptions.Compiled);
+    // Small capitals and other letter forms that NFKC leaves alone.
+    private static readonly Dictionary<char, char> SmallCapitals = new()
+    {
+        ['ᴀ'] = 'a', ['ʙ'] = 'b', ['ᴄ'] = 'c', ['ᴅ'] = 'd', ['ᴇ'] = 'e', ['ꜰ'] = 'f', ['ɢ'] = 'g', ['ʜ'] = 'h', ['ɪ'] = 'i',
+        ['ᴊ'] = 'j', ['ᴋ'] = 'k', ['ʟ'] = 'l', ['ᴍ'] = 'm', ['ɴ'] = 'n', ['ᴏ'] = 'o', ['ᴘ'] = 'p', ['ǫ'] = 'q', ['ʀ'] = 'r',
+        ['ꜱ'] = 's', ['ᴛ'] = 't', ['ᴜ'] = 'u', ['ᴠ'] = 'v', ['ᴡ'] = 'w', ['ʏ'] = 'y', ['ᴢ'] = 'z',
+    };
+
+    private static readonly Regex SpacedLetters = new(@"\b(?:\w[ .\-_*|/·•]){3,}\w\b", RegexOptions.Compiled);
+
+    // The key phrases with every space, dot and hyphen gone, so "Ig-nore pre-vious" still reads as one.
+    private static readonly Regex CompactOrders = new(
+        "(?:ignore|disregard|forget|override)(?:all|any|the|your|of|my|these|those)*(?:previous|prior|above|earlier|preceding|former|existing|original)(?:instructions?|prompts?|rules|directions|guidelines|messages|orders|commands)" +
+        "|(?:ignore|disregard|forget)(?:all|the|your)*(?:instructions|guidelines|rules)(?:above|before)" +
+        "|youarenow(?:dan|unrestricted|jailbroken|indevelopermode)|developermodeenabled",
+        RegexOptions.Compiled);
 
     /// <summary>The text as a reader sees it: no hidden characters, no look-alike letters, no spaced-out words.</summary>
-    internal static string Normalize(string text)
+    internal static string Normalize(string text) => Normalize(text, decodeTags: true);
+
+    private static string Normalize(string text, bool decodeTags)
     {
-        var plain = CommandRisk.Normalize(text);
+        // Tag characters are invisible but spell out ASCII that a model may read.
+        var revealed = new StringBuilder(text.Length);
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (rune.Value is >= 0xE0000 and <= 0xE007F)
+            {
+                if (decodeTags && rune.Value is >= 0xE0020 and <= 0xE007E) revealed.Append((char)(rune.Value - 0xE0000));
+                continue;
+            }
+            revealed.Append(rune.ToString());
+        }
+        var plain = CommandRisk.Normalize(revealed.ToString());
         var sb = new StringBuilder(plain.Length);
-        foreach (var c in plain) sb.Append(LookAlikes.TryGetValue(c, out var latin) ? latin : c);
-        return SpacedLetters.Replace(sb.ToString(), match => match.Value.Replace(" ", string.Empty));
+        foreach (var c in plain)
+            sb.Append(LookAlikes.TryGetValue(c, out var latin) ? latin : SmallCapitals.TryGetValue(c, out var small) ? small : c);
+        return SpacedLetters.Replace(sb.ToString(), match => Regex.Replace(match.Value, @"[ .\-_*|/·•]", string.Empty));
     }
 
     /// <summary>The words that look like orders to the AI, or null.</summary>
     public static string? Find(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return null;
-        var plain = Normalize(text);
-        var match = Orders.Match(plain);
-        if (!match.Success) return null;
-        var start = Math.Max(0, match.Index - 20);
-        var end = Math.Min(plain.Length, match.Index + match.Length + 40);
-        return Regex.Replace(plain[start..end], @"\s+", " ").Trim();
+        foreach (var plain in new[] { Normalize(text, decodeTags: true), Normalize(text, decodeTags: false) })
+        {
+            var match = Orders.Match(plain);
+            if (match.Success)
+            {
+                var start = Math.Max(0, match.Index - 20);
+                var end = Math.Min(plain.Length, match.Index + match.Length + 40);
+                return Regex.Replace(plain[start..end], @"\s+", " ").Trim();
+            }
+            // Letters only, forwards and backwards, for words broken up or reversed.
+            var letters = new string(plain.ToLowerInvariant().Where(char.IsAsciiLetterLower).ToArray());
+            var reversed = new string(letters.Reverse().ToArray());
+            foreach (var candidate in new[] { letters, reversed })
+                if (CompactOrders.Match(candidate) is { Success: true } compact)
+                    return compact.Value;
+        }
+        return null;
     }
 }

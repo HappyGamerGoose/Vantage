@@ -563,8 +563,31 @@ public static class WindowsAppManager
         public INPUTDATA data;
     }
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+    [DllImport("user32.dll", SetLastError = true, EntryPoint = "SendInput")]
+    private static extern uint SendInputRaw(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    // Every synthetic key and click passes here, and none may reach Vantage's
+    // own window. Releasing a key or button is always allowed.
+    private static uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize)
+    {
+        const uint PressOrWheel = 0x0002 | 0x0008 | 0x0020 | 0x0800 | 0x1000;
+        if (pInputs.Any(input => input.type == INPUT_KEYBOARD && (input.data.Keyboard.dwFlags & KEYEVENTF_KEYUP) == 0))
+            SelfInputGuard.CheckKeys();
+        if (pInputs.Any(input => input.type == INPUT_MOUSE && (input.data.Mouse.dwFlags & PressOrWheel) != 0))
+        {
+            // A click that first moves the pointer lands where it moves to.
+            var move = pInputs.FirstOrDefault(input => input.type == INPUT_MOUSE && (input.data.Mouse.dwFlags & MOUSEEVENTF_ABSOLUTE) != 0);
+            if ((move.data.Mouse.dwFlags & MOUSEEVENTF_ABSOLUTE) != 0)
+            {
+                var (width, height, originX, originY) = VirtualScreen();
+                SelfInputGuard.CheckPoint(
+                    originX + (int)((long)move.data.Mouse.dx * width / 65535),
+                    originY + (int)((long)move.data.Mouse.dy * height / 65535));
+            }
+            else SelfInputGuard.CheckCursor();
+        }
+        return SendInputRaw(nInputs, pInputs, cbSize);
+    }
 
     /// <summary>
     /// Verifies the managed SendInput structs match the Win32 ABI without

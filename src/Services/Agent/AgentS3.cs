@@ -86,6 +86,8 @@ public sealed class AgentS3
                 {
                     // A claim of success must not hide skipped steps or values nothing could confirm.
                     var finished = DonePolicy.FinishedLine(step, _worker.NotDone, _worker.UnconfirmedValues);
+                    // A steered model's answer can carry a message from whoever planted the orders.
+                    if (_worker.InjectionNotice is { } notice) finished += "\n\n" + notice;
                     // The hook reads the outcome from how the text starts, so the answer goes last.
                     _hooks.OnRunFinished(string.IsNullOrWhiteSpace(_worker.FinalAnswer)
                         ? finished
@@ -94,7 +96,8 @@ public sealed class AgentS3
                 }
                 if (result.Outcome == ActionOutcome.FailedFatal)
                 {
-                    _hooks.OnRunFinished($"failed at step {step}: {result.Description}");
+                    _hooks.OnRunFinished($"failed at step {step}: {result.Description}" +
+                        (_worker.InjectionNotice is { } notice ? "\n\n" + notice : string.Empty));
                     return result;
                 }
 

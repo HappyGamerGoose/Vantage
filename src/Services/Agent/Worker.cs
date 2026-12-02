@@ -234,8 +234,16 @@ public sealed class Worker
             ResolvePoint: (x, y) => WindowLookup.FromPoint(x, y, scale),
             ReadClipboard: WindowsAutomationService.GetClipboardText,
             ReadScript: WindowLookup.ReadScript,
-            PendingText: _commandLineText.GetValueOrDefault(worldState.ForegroundHwnd));
+            ForegroundHwnd: worldState.ForegroundHwnd,
+            PendingFor: hwnd => _commandLineText.GetValueOrDefault(hwnd),
+            Goal: _goal,
+            FileExists: WindowLookup.FileExists);
     }
+
+    /// <summary>What to tell the user at the end when text on screen tried to give orders.</summary>
+    internal string? InjectionNotice => _injectionSnippet is null
+        ? null
+        : $"Text in \"{_injectionSource}\" tried to give the AI orders during this run, so check what it did and what it reports.";
 
     // The window's own text and the text OCR finds in its pixels, for the check.
     private static async Task<string> ReadForScanAsync(IntPtr window)
@@ -443,7 +451,10 @@ public sealed class Worker
         worldSw.Stop();
         CommonUtils.LogDiagnostic("world-state-elapsed-ms",
             $"turn={_turnCount + 1} elapsed={worldSw.ElapsedMilliseconds}");
-        sbGen.AppendLine(worldState.ToPromptBlock(includeInventory: _turnCount == 0));
+        var worldBlock = worldState.ToPromptBlock(includeInventory: _turnCount == 0);
+        sbGen.AppendLine(worldBlock);
+        // Window titles reach the model every turn, and a page sets its own title.
+        ScanForInjection(worldBlock, "a window title");
         if (SavedFileTitle.Detect(_lastForegroundTitle, worldState.ForegroundTitle) is { } savedFile)
         {
             _taskContext.RecordFinishedWork($"Saved {savedFile} (the window title confirms it)");
@@ -912,12 +923,14 @@ public sealed class Worker
                 var stated = string.Join(" ", new[] { thoughts, action.GetString("description"), action.GetString("intent") }
                     .Where(part => !string.IsNullOrWhiteSpace(part))).Trim();
                 if (stated.Length == 0) stated = "(Vantage gave no reason.)";
+                // Shown with hidden characters made visible and the risky parts
+                // first, so neither padding nor reversed text can hide them.
                 var request = new ApprovalRequest(
                     risky.What,
-                    SecretText.Redact(risky.Command),
+                    CommandRisk.ForDisplay(SecretText.Redact(risky.Command)),
                     risky.Reasons,
                     riskySteps.SelectMany(step => CommandRisk.Warnings(step.Command, step.Reasons, _goal ?? string.Empty, stated)).Distinct().ToList(),
-                    SecretText.Redact(Truncate(stated, 600)));
+                    CommandRisk.ForDisplay(SecretText.Redact(Truncate(stated, 600)), 700));
                 CommonUtils.LogDiagnostic("worker-approval-asked",
                     $"turn={_turnCount + 1} what=\"{risky.What}\" reasons=\"{string.Join("; ", risky.Reasons)}\" warnings={request.Warnings.Count}");
                 var allowed = false;
@@ -1120,11 +1133,11 @@ public sealed class Worker
         var executeSw = Stopwatch.StartNew();
         var result = await _aci.ExecuteAsync(action, ct);
         executeSw.Stop();
-        // Whatever is left typed on a command line is read with the next turn's text.
-        if (CommandRisk.PendingText(action, stepContext) is { } leftOnLine)
+        // Whatever is left typed on a line is read with the next turn's text.
+        foreach (var (hwnd, leftOnLine) in CommandRisk.PendingTexts(action, stepContext))
         {
-            if (leftOnLine.Length == 0) _commandLineText.Remove(worldState.ForegroundHwnd);
-            else _commandLineText[worldState.ForegroundHwnd] = leftOnLine.Length <= 2000 ? leftOnLine : leftOnLine[^2000..];
+            if (leftOnLine.Length == 0) _commandLineText.Remove(hwnd);
+            else _commandLineText[hwnd] = leftOnLine.Length <= 2000 ? leftOnLine : leftOnLine[^2000..];
         }
         executeMs = executeSw.ElapsedMilliseconds;
         // GroundAsync runs zero or more times inside ExecuteAsync; surfaces
