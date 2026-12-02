@@ -29,24 +29,36 @@ internal static class RunSnapshot
     /// <summary>The only files the snapshot covers, and the only ones it ever writes.</summary>
     internal static readonly string[] Covered = { LocalPreferences.FileName, ProviderStore.FileName };
 
-    private sealed record Snapshot(int Pid, Dictionary<string, string?> Files);
+    /// <summary>The copy, whose Vantage made it and which run holds it now.</summary>
+    private sealed record Snapshot(int Pid, Dictionary<string, string?> Files, string? RunId = null);
 
-    /// <summary>Copies the files as a run starts.</summary>
-    public static void Begin()
+    /// <summary>
+    /// Copies the files as a run starts, and returns the run's id for
+    /// <see cref="End"/>. A run sent while the last one is still stopping
+    /// keeps that run's copy, since the files may not have been put back yet.
+    /// </summary>
+    public static string Begin()
     {
+        var runId = Guid.NewGuid().ToString("N");
         lock (Gate)
         {
             try
             {
+                if (Load() is { } current && current.Pid == Environment.ProcessId)
+                {
+                    Write(current with { RunId = runId });
+                    return runId;
+                }
                 var files = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
                 foreach (var name in Covered) files[name] = Read(name);
-                Write(new Snapshot(Environment.ProcessId, files));
+                Write(new Snapshot(Environment.ProcessId, files, runId));
             }
             catch (Exception ex)
             {
                 CommonUtils.LogDiagnostic("run-snapshot-failed", ex.Message);
             }
         }
+        return runId;
     }
 
     /// <summary>Keeps the copy in step with a file Vantage itself just saved during a run.</summary>
@@ -67,14 +79,19 @@ internal static class RunSnapshot
         }
     }
 
-    /// <summary>Drops the copy once the run has ended and the files are Vantage's again.</summary>
-    public static void End()
+    /// <summary>
+    /// Drops the copy once the run has ended and the files are Vantage's again.
+    /// A run stopped by a newer one leaves the copy to that run: dropping it
+    /// left the newer run unprotected if Vantage was then ended.
+    /// </summary>
+    public static void End(string runId)
     {
         lock (Gate)
         {
             try
             {
-                if (Load() is { } snapshot && snapshot.Pid != Environment.ProcessId) return;
+                if (Load() is { } snapshot
+                    && (snapshot.Pid != Environment.ProcessId || (snapshot.RunId is not null && snapshot.RunId != runId))) return;
                 File.Delete(MarkerPath);
             }
             catch

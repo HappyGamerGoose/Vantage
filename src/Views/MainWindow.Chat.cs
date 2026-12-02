@@ -178,17 +178,17 @@ public sealed partial class MainWindow
         var agentRunCts = CancellationTokenSource.CreateLinkedTokenSource(token);
         _agentRunCts = agentRunCts;
         var panicTask = RunPanicMonitorAsync(agentRunCts.Token);
+        // If a command ends Vantage before the run does, the next start puts
+        // the settings and providers back from this copy.
+        var snapshotRun = RunSnapshot.Begin();
 
         try
         {
-            // If a command ends Vantage before the run does, the next start puts
-            // the settings and providers back from this copy.
-            RunSnapshot.Begin();
             var monitor = WindowsAutomationService.GetPrimaryMonitor();
             var agentS3 = new AgentS3(
                 activeProvider,
                 monitor,
-                new MainWindowAgentHooks(this, conversation, assistantMessage),
+                new MainWindowAgentHooks(this, conversation, assistantMessage, snapshotRun),
                 taskContextKey: conversation.Id,
                 enableReflection: true,
                 temperature: 0.0,
@@ -245,7 +245,7 @@ public sealed partial class MainWindow
             await PersistAsync();
             // The run's end puts the files back and drops the copy; this covers
             // a run that failed before it could report its end.
-            RunSnapshot.End();
+            RunSnapshot.End(snapshotRun);
             RestoreComposerFocus();
         }
     }

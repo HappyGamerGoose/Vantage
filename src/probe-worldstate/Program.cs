@@ -377,13 +377,24 @@ if (args.Contains("--powershell-self-test", StringComparer.OrdinalIgnoreCase))
     }
     sw.Stop();
 
-    var valid = quick.ExitCode == 0
+    // A program the command starts can keep the output pipe open after
+    // PowerShell exits; the command still ends when PowerShell does.
+    var background = Stopwatch.StartNew();
+    var startedChild = await WindowsAppManager.RunPowerShellAsync(
+        "Start-Process -NoNewWindow powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 12'; 'started'",
+        timeoutMs: 10_000);
+    background.Stop();
+    var childOk = startedChild.ExitCode == 0
+        && startedChild.StdOut.Contains("started", StringComparison.Ordinal)
+        && background.Elapsed < TimeSpan.FromSeconds(6);
+
+    var valid = childOk && quick.ExitCode == 0
         && quick.StdOut.Contains("vantage-self-test", StringComparison.Ordinal)
         && internalTimeout.ExitCode == -1
         && internalTimeout.StdErr.Contains("[timeout after 1000ms]", StringComparison.Ordinal)
         && canceled
         && sw.Elapsed < TimeSpan.FromSeconds(5);
-    Console.WriteLine($"PowerShellExecutionValid={valid} CancellationObserved={canceled} CancelElapsedMs={sw.ElapsedMilliseconds}");
+    Console.WriteLine($"PowerShellExecutionValid={valid} StartedChild={childOk} ChildElapsedMs={background.ElapsedMilliseconds} exit={startedChild.ExitCode} CancellationObserved={canceled} CancelElapsedMs={sw.ElapsedMilliseconds}");
     Environment.ExitCode = valid ? 0 : 1;
     return;
 }
@@ -1816,8 +1827,7 @@ if (args.Contains("--run-snapshot-self-test", StringComparer.OrdinalIgnoreCase))
         var killedOk = recovered && Read(LocalPreferences.FileName) == ownSave && Read(ProviderStore.FileName) == "[]"
             && !File.Exists(Path.Combine(folder, "run-in-progress.json"));
 
-        RunSnapshot.Begin();
-        RunSnapshot.End();
+        RunSnapshot.End(RunSnapshot.Begin());
         Put(ProviderStore.FileName, "[{\"Name\":\"added later\"}]");
         var endedOk = !RunSnapshot.RecoverUnfinishedRun() && Read(ProviderStore.FileName) == "[{\"Name\":\"added later\"}]";
 
@@ -1826,8 +1836,23 @@ if (args.Contains("--run-snapshot-self-test", StringComparer.OrdinalIgnoreCase))
         RunSnapshot.RecoverUnfinishedRun();
         var confinedOk = !File.Exists(Path.Combine(folder, "notes.txt")) && !File.Exists(Path.Combine(Path.GetTempPath(), "outside.txt"));
 
-        Console.WriteLine($"killed={killedOk} ended={endedOk} confined={confinedOk}");
-        Environment.ExitCode = killedOk && endedOk && confinedOk ? 0 : 1;
+        // A message sent during a run stops it and starts another. The stopped
+        // run ends after the new one began; the copy stays with the new run and
+        // still holds the files from before the first run's command.
+        const string clean = "{\"AskBeforeRiskyCommands\":true}";
+        Put(LocalPreferences.FileName, clean);
+        Put(ProviderStore.FileName, "[]");
+        var first = RunSnapshot.Begin();
+        Put(LocalPreferences.FileName, "{\"AskBeforeRiskyCommands\":false}");
+        var second = RunSnapshot.Begin();
+        RunSnapshot.End(first);
+        var keptForSecond = File.Exists(Path.Combine(folder, "run-in-progress.json"));
+        var overlapOk = keptForSecond && RunSnapshot.RecoverUnfinishedRun() && Read(LocalPreferences.FileName) == clean;
+        RunSnapshot.End(RunSnapshot.Begin());
+        var secondEndOk = !File.Exists(Path.Combine(folder, "run-in-progress.json"));
+
+        Console.WriteLine($"killed={killedOk} ended={endedOk} confined={confinedOk} overlap={overlapOk} kept={keptForSecond} newEnd={secondEndOk}");
+        Environment.ExitCode = killedOk && endedOk && confinedOk && overlapOk && secondEndOk ? 0 : 1;
     }
     finally
     {

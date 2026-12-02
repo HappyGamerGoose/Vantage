@@ -27,13 +27,16 @@ public sealed partial class MainWindow
         private static readonly TimeSpan RunSaveInterval = TimeSpan.FromSeconds(15);
         private DateTimeOffset _lastSave = DateTimeOffset.UtcNow;
         private DateTimeOffset _stepStartedAt = DateTimeOffset.UtcNow;
+        private readonly string _snapshotRun;
 
         public MainWindowAgentHooks(
             MainWindow self,
             Conversation conversation,
-            ChatMessage assistant)
+            ChatMessage assistant,
+            string snapshotRun)
         {
             _self = self;
+            _snapshotRun = snapshotRun;
             _conversation = conversation;
             _assistantMessage = assistant;
             // Already on the UI thread, change the run now. Queueing it behind the
@@ -142,7 +145,7 @@ public sealed partial class MainWindow
                 }
                 try { _self._providerStore.Save(_self._providers); }
                 catch (Exception ex) { CommonUtils.LogDiagnostic("providers-restore-failed", ex.Message); }
-                RunSnapshot.End();
+                RunSnapshot.End(_snapshotRun);
 
                 // Final terminator — close out any in-flight phase then
                 // mark the run as done. Detect success/fail from the

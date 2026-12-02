@@ -56,7 +56,16 @@ public static class ModelCatalogService
             });
         }
 
-        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+        }
+        catch (JsonException)
+        {
+            throw new InvalidOperationException("The provider's model list was in an unexpected format.");
+        }
+        using var _ = doc;
         var root = doc.RootElement;
         var items = root.ValueKind == JsonValueKind.Array
             ? root
@@ -65,9 +74,13 @@ public static class ModelCatalogService
             throw new InvalidOperationException("The provider's model list was in an unexpected format.");
 
         return items.EnumerateArray()
+            // An entry that is neither a name nor an object with a text id is
+            // skipped; reading it as one threw and showed a .NET message.
             .Select(e => e.ValueKind == JsonValueKind.String
                 ? e.GetString()
-                : e.TryGetProperty("id", out var id) ? id.GetString() : null)
+                : e.ValueKind == JsonValueKind.Object && e.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String
+                    ? id.GetString()
+                    : null)
             .Where(id => !string.IsNullOrWhiteSpace(id))
             .Select(id => id!)
             .Distinct(StringComparer.Ordinal)

@@ -339,19 +339,31 @@ public static class WindowsAppManager
             // the command printed before it was killed.
             var stdout = new StringBuilder();
             var stderr = new StringBuilder();
-            proc.OutputDataReceived += (_, e) => { if (e.Data is not null) lock (stdout) stdout.AppendLine(e.Data); };
-            proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) lock (stderr) stderr.AppendLine(e.Data); };
+            var stdoutDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var stderrDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            proc.OutputDataReceived += (_, e) => { if (e.Data is null) stdoutDone.TrySetResult(); else lock (stdout) stdout.AppendLine(e.Data); };
+            proc.ErrorDataReceived += (_, e) => { if (e.Data is null) stderrDone.TrySetResult(); else lock (stderr) stderr.AppendLine(e.Data); };
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
+            var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            proc.EnableRaisingEvents = true;
+            proc.Exited += (_, _) => exited.TrySetResult();
+            if (proc.HasExited) exited.TrySetResult();
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var effectiveTimeoutMs = Math.Clamp(timeoutMs, 1_000, 600_000);
             timeoutCts.CancelAfter(effectiveTimeoutMs);
             try
             {
-                await proc.WaitForExitAsync(timeoutCts.Token);
-                // Parameterless WaitForExit lets the async readers drain.
-                proc.WaitForExit();
+                // PowerShell's own exit ends the wait. Waiting for its output to
+                // close as well hung on any program the command started, such as
+                // Start-Process -NoNewWindow or a GUI app run directly, which keeps
+                // the pipe open: a finished command waited out its whole time limit
+                // and was then reported as killed.
+                await exited.Task.WaitAsync(timeoutCts.Token);
+                // What is still in the pipe is read for a moment longer.
+                await Task.WhenAny(Task.WhenAll(stdoutDone.Task, stderrDone.Task), Task.Delay(1_000, ct));
+                ct.ThrowIfCancellationRequested();
             }
             catch (OperationCanceledException)
             {
