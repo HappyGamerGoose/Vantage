@@ -283,6 +283,20 @@ public static class WindowsAppManager
 
     public sealed record PowerShellResult(int ExitCode, string StdOut, string StdErr);
 
+    private static string CommandWorkFolder()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "Vantage", "work");
+        try
+        {
+            Directory.CreateDirectory(folder);
+            return folder;
+        }
+        catch
+        {
+            return Path.GetTempPath();
+        }
+    }
+
     /// <summary>
     /// Runs a single PowerShell -Command under powershell.exe with
     /// NoProfile + NonInteractive + a hard timeout. Returns stdout/stderr
@@ -305,7 +319,10 @@ public static class WindowsAppManager
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
-                CreateNoWindow = true
+                CreateNoWindow = true,
+                // A relative path reaches only this folder, not Vantage's own
+                // files or wherever Vantage happened to be started from.
+                WorkingDirectory = CommandWorkFolder(),
             };
             psi.ArgumentList.Add("-NoProfile");
             psi.ArgumentList.Add("-NonInteractive");

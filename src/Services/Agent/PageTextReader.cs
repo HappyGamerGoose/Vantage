@@ -39,6 +39,14 @@ internal static class SecretText
         if (string.IsNullOrEmpty(text)) return text ?? string.Empty;
         return LongToken.Replace(KnownKey.Replace(text, Mask), Mask);
     }
+
+    /// <summary>Every key, token or account ID in the text.</summary>
+    public static IEnumerable<string> Find(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) yield break;
+        foreach (Match match in KnownKey.Matches(text)) yield return match.Value;
+        foreach (Match match in LongToken.Matches(text)) yield return match.Value;
+    }
 }
 
 internal static class PageTextReader

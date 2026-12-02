@@ -1562,9 +1562,13 @@ public sealed class VantageACI
         s.Length <= n ? s : s.Substring(0, n) + "…";
 
     /// <param name="asSource">What of the note counts as a source of values, when not all of it does.</param>
+    /// <summary>How many notes tools have added in this run, so each is checked once.</summary>
+    public long NotesAdded { get; private set; }
+
     private void AddNote(string note, string? asSource = null)
     {
         if (string.IsNullOrWhiteSpace(note)) return;
+        NotesAdded++;
         _toolOutput.Add(Truncate(asSource ?? note, 4_000));
         if (_toolOutput.Count > 32) _toolOutput.RemoveAt(0);
         Notes.Add(Truncate(note, 4_000));

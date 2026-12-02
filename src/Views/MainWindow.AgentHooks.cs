@@ -189,11 +189,15 @@ public sealed partial class MainWindow
         }
 
         private static readonly TimeSpan ApprovalTimeout = TimeSpan.FromMinutes(2);
+        // Long enough that a key already on its way, or one sent the moment the
+        // dialog appears, cannot allow the step.
+        private static readonly TimeSpan ApprovalArmDelay = TimeSpan.FromSeconds(1.5);
 
         /// <summary>
         /// Shows the risky step and waits for the user. The run is paused while
-        /// the dialog is open, so the model cannot answer it. No answer, a
-        /// closed dialog or any failure counts as no.
+        /// the dialog is open, so the model cannot answer it, and a click or key
+        /// that a program sends, rather than the user's own mouse or keyboard,
+        /// cannot allow it. No answer, a closed dialog or any failure counts as no.
         /// </summary>
         public Task<bool> RequestApprovalAsync(ApprovalRequest request, CancellationToken ct)
         {
@@ -204,10 +208,12 @@ public sealed partial class MainWindow
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(ApprovalTimeout);
                 ContentDialog? dialog = null;
+                using var origin = new InputOriginGuard();
+                if (!origin.Watching) CommonUtils.LogDiagnostic("approval-input-watch-unavailable", string.Empty);
                 try
                 {
                     BringVantageToFront(_self);
-                    dialog = BuildApprovalDialog(request);
+                    dialog = BuildApprovalDialog(request, origin);
                     using var hide = timeout.Token.Register(() => _self.DispatcherQueue.TryEnqueue(() => dialog.Hide()));
                     var result = await dialog.ShowAsync();
                     answer.TrySetResult(result == ContentDialogResult.Primary && !timeout.IsCancellationRequested);
@@ -230,7 +236,7 @@ public sealed partial class MainWindow
             return answer.Task;
         }
 
-        private ContentDialog BuildApprovalDialog(ApprovalRequest request)
+        private ContentDialog BuildApprovalDialog(ApprovalRequest request, InputOriginGuard origin)
         {
             var body = new StackPanel { Spacing = 10, MaxWidth = 560 };
             body.Children.Add(new TextBlock
@@ -268,6 +274,14 @@ public sealed partial class MainWindow
                 TextWrapping = TextWrapping.Wrap,
                 Opacity = 0.7,
             });
+            var programNote = new TextBlock
+            {
+                Text = "That Allow came from a program, not from your own mouse or keyboard, so it was ignored. If you want to allow this, click Allow once yourself.",
+                TextWrapping = TextWrapping.Wrap,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Visibility = Visibility.Collapsed,
+            };
+            body.Children.Add(programNote);
 
             var dialog = new ContentDialog
             {
@@ -277,7 +291,21 @@ public sealed partial class MainWindow
                 CloseButtonText = "Don't allow",
                 // A stray Enter must not allow it.
                 DefaultButton = ContentDialogButton.Close,
+                IsPrimaryButtonEnabled = false,
                 XamlRoot = _self.RootGrid.XamlRoot,
+            };
+            var arm = _self.DispatcherQueue.CreateTimer();
+            arm.Interval = ApprovalArmDelay;
+            arm.IsRepeating = false;
+            arm.Tick += (_, _) => dialog.IsPrimaryButtonEnabled = true;
+            dialog.Opened += (_, _) => arm.Start();
+            dialog.Closed += (_, _) => arm.Stop();
+            dialog.PrimaryButtonClick += (_, args) =>
+            {
+                if (!origin.LastPressFromProgram) return;
+                args.Cancel = true;
+                programNote.Visibility = Visibility.Visible;
+                CommonUtils.LogDiagnostic("approval-program-input-ignored", $"presses={origin.ProgramPresses}");
             };
             DialogStyle.Apply(dialog, _self.RootGrid);
             return dialog;

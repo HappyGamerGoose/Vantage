@@ -203,7 +203,61 @@ public sealed class Worker
     private const int MaxDeclines = 3;
     private string? _injectionSnippet;
     private string? _injectionSource;
-    private const int InjectionScanBudgetMs = 800;
+    // In screenshot mode the window's text and the text in its pixels are read
+    // while the model answers, and checked before its action runs.
+    private const int BackgroundTextBudgetMs = 1500;
+    private const int BackgroundScanWaitMs = 2500;
+    private Task<string>? _backgroundScan;
+    private string _backgroundScanSource = string.Empty;
+    private long _notesScanned;
+    // Text typed into a command line and not yet entered, by window, so a
+    // command typed over several turns is read whole.
+    private readonly Dictionary<long, string> _commandLineText = new();
+    // Characters each unnamed site has received in web addresses this run.
+    private readonly Dictionary<string, int> _sentToSites = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly uint SelfPid = (uint)Environment.ProcessId;
+    private static readonly string SelfProcess = WindowLookup.ProcessName((uint)Environment.ProcessId);
+
+    /// <summary>Where this turn's input can land, for the guards.</summary>
+    private StepContext BuildStepContext(WorldStateProbe worldState)
+    {
+        var scale = WindowsAutomationService.GetPrimaryMonitor().LogicalToPhysicalScale;
+        return new StepContext(
+            worldState.ForegroundProcess,
+            worldState.ForegroundTitle,
+            WindowLookup.ClassName(new IntPtr(worldState.ForegroundHwnd)),
+            (uint)worldState.ForegroundPid,
+            SelfPid,
+            SelfProcess,
+            ResolveWindow: WindowLookup.FromId,
+            ResolveTitle: WindowLookup.FromTitle,
+            ResolvePoint: (x, y) => WindowLookup.FromPoint(x, y, scale),
+            ReadClipboard: WindowsAutomationService.GetClipboardText,
+            ReadScript: WindowLookup.ReadScript,
+            PendingText: _commandLineText.GetValueOrDefault(worldState.ForegroundHwnd));
+    }
+
+    // The window's own text and the text OCR finds in its pixels, for the check.
+    private static async Task<string> ReadForScanAsync(IntPtr window)
+    {
+        var text = PageTextReader.ReadAsync(window, TimeSpan.FromMilliseconds(BackgroundTextBudgetMs));
+        var pixels = ScreenOcr.ReadWindowAsync(window, TimeSpan.FromMilliseconds(OcrBudgetMs));
+        await Task.WhenAll(text, pixels);
+        return text.Result + "\n" + pixels.Result;
+    }
+
+    /// <summary>Checks what the background read found before the action runs.</summary>
+    private async Task FinishBackgroundScanAsync(CancellationToken ct)
+    {
+        if (_backgroundScan is not { } scan) return;
+        _backgroundScan = null;
+        var finished = await Task.WhenAny(scan, Task.Delay(BackgroundScanWaitMs, ct));
+        ct.ThrowIfCancellationRequested();
+        if (finished == scan && scan.Status == TaskStatus.RanToCompletion)
+            ScanForInjection(scan.Result, _backgroundScanSource);
+        else
+            CommonUtils.LogDiagnostic("worker-scan-late", $"turn={_turnCount + 1}");
+    }
 
     /// <summary>
     /// Notes text that addresses the AI with orders. From then on every command
@@ -224,7 +278,7 @@ public sealed class Worker
     /// tried to give orders, and staying in the task does not when Vantage has
     /// administrator rights.
     /// </summary>
-    private bool WithinTaskOrUnattended((string What, string Command, List<string> Reasons) risky)
+    private bool WithinTaskOrUnattended(RiskyStepInfo risky)
     {
         if (_injectionSnippet is not null) return false;
         if (!Environment.IsPrivilegedProcess && CommandRisk.WithinTask(risky.Command, risky.Reasons, _goal ?? string.Empty))
@@ -442,12 +496,14 @@ public sealed class Worker
             if (textBlock.Length > 0) sbGen.AppendLine(textBlock);
             ScanForInjection(windowText, worldState.ForegroundTitle);
         }
-        else if (_injectionSnippet is null && BrowserPolicy.IsBrowserProcess(worldState.ForegroundProcess ?? string.Empty))
+        else if (_injectionSnippet is null)
         {
-            // A web page is where planted orders are likeliest. The model sees it
-            // in the screenshot, so its text is checked here even though it is not sent.
-            ScanForInjection(await PageTextReader.ReadAsync(controlsWindow, TimeSpan.FromMilliseconds(InjectionScanBudgetMs)),
-                worldState.ForegroundTitle);
+            // The model sees the window in the screenshot, text in pictures
+            // included, so both are checked even though neither is sent as text.
+            // The reading happens while the model answers and is awaited before
+            // its action runs, so it costs no time.
+            _backgroundScanSource = worldState.ForegroundTitle ?? "the screen";
+            _backgroundScan = ReadForScanAsync(controlsWindow);
         }
         ScanForInjection(string.Join("\n", controls.Select(control => control.Name)), worldState.ForegroundTitle);
         controlsSw.Stop();
@@ -521,7 +577,11 @@ public sealed class Worker
 
         if (_aci.Notes.Count > 0)
             sbGen.AppendLine($"Current Text Buffer = [{string.Join(",", _aci.Notes.TakeLast(8))}]");
-        if (_aci.ToolOutput.Count > 0) ScanForInjection(_aci.ToolOutput[^1], "command output");
+        // Every note a tool added since the last turn: command output, window
+        // lists, window trees and the clipboard can all carry planted orders.
+        var freshNotes = (int)Math.Min(_aci.NotesAdded - _notesScanned, _aci.Notes.Count);
+        foreach (var note in _aci.Notes.TakeLast(Math.Max(freshNotes, 0))) ScanForInjection(note, "tool output");
+        _notesScanned = _aci.NotesAdded;
 
         if (_recentSuccesses.Count > 0)
             sbGen.AppendLine($"RECENT_SUCCESSES = [{string.Join(" | ", _recentSuccesses)}]");
@@ -782,13 +842,29 @@ public sealed class Worker
             return new ActionResult(ActionOutcome.Success, notepadRefusal);
         }
 
+        // Vantage's own window is never part of a task: a steered model could
+        // switch off its safety settings there or point it at another provider.
+        var stepContext = BuildStepContext(worldState);
+        if (CommandRisk.TouchesVantage(action, stepContext))
+        {
+            const string selfRefusal =
+                "NOT DONE: nothing was done. That is Vantage's own window, which is never part of a task. " +
+                "Work in the other apps; if the task needs Vantage itself, list it in not_done.";
+            CommonUtils.LogDiagnostic("worker-self-held", $"turn={_turnCount + 1} action={action.Action}");
+            HoldAction(selfRefusal);
+            return new ActionResult(ActionOutcome.Success, selfRefusal);
+        }
+
+        // What the window and its pixels said, read while the model answered.
+        await FinishBackgroundScanAsync(ct);
+
         // A command that could do lasting harm waits for the user, since a page,
         // file or message the model read may have put it there. After text on
         // screen tried to give orders, or when Vantage has administrator rights,
         // every command waits.
         // Data leaving in a web address is refused without asking anyone: a real
         // task almost never needs it, and a steered model needs no risky command for it.
-        if (OutboundData.Find(action, worldState.ForegroundProcess) is { } carried)
+        if (OutboundData.Find(action, stepContext, _goal, _sentToSites) is { } carried)
         {
             var outboundRefusal = $"NOT DONE: nothing was opened or sent. That web address carries {carried}, which would send data from this PC. " +
                                   "Open addresses without data in them; if the task really needs to send data somewhere, list it in not_done.";
@@ -799,13 +875,23 @@ public sealed class Worker
 
         var elevated = Environment.IsPrivilegedProcess;
         var steered = _injectionSnippet is not null;
-        if (CommandRisk.RiskyStep(action, worldState.ForegroundProcess, worldState.ForegroundTitle,
+        // Every step of a batch is checked, and the user sees every one that needs them.
+        var riskySteps = CommandRisk.RiskySteps(action, stepContext,
                 everyCommand: elevated || steered,
                 everyCommandReason: elevated
                     ? "runs a command while Vantage has administrator rights"
-                    : "runs a command after text on screen tried to give the AI orders") is { } risky
-            && !WithinTaskOrUnattended(risky))
+                    : "runs a command after text on screen tried to give the AI orders")
+            .Where(step => !WithinTaskOrUnattended(step))
+            .ToList();
+        if (riskySteps.Count > 0)
         {
+            var risky = riskySteps.Count == 1
+                ? riskySteps[0]
+                : new RiskyStepInfo(
+                    $"Run these {riskySteps.Count} steps",
+                    string.Join("\n\n", riskySteps.Select(step => step.What + ":\n" + step.Command)),
+                    riskySteps.SelectMany(step => step.Reasons).Distinct().ToList(),
+                    riskySteps.Any(step => step.IsCommand));
             var key = risky.Command.Trim();
             string? refusal = null;
             if (!_askBeforeRisky)
@@ -830,7 +916,7 @@ public sealed class Worker
                     risky.What,
                     SecretText.Redact(risky.Command),
                     risky.Reasons,
-                    CommandRisk.Warnings(risky.Command, risky.Reasons, _goal ?? string.Empty, stated),
+                    riskySteps.SelectMany(step => CommandRisk.Warnings(step.Command, step.Reasons, _goal ?? string.Empty, stated)).Distinct().ToList(),
                     SecretText.Redact(Truncate(stated, 600)));
                 CommonUtils.LogDiagnostic("worker-approval-asked",
                     $"turn={_turnCount + 1} what=\"{risky.What}\" reasons=\"{string.Join("; ", risky.Reasons)}\" warnings={request.Warnings.Count}");
@@ -1034,6 +1120,12 @@ public sealed class Worker
         var executeSw = Stopwatch.StartNew();
         var result = await _aci.ExecuteAsync(action, ct);
         executeSw.Stop();
+        // Whatever is left typed on a command line is read with the next turn's text.
+        if (CommandRisk.PendingText(action, stepContext) is { } leftOnLine)
+        {
+            if (leftOnLine.Length == 0) _commandLineText.Remove(worldState.ForegroundHwnd);
+            else _commandLineText[worldState.ForegroundHwnd] = leftOnLine.Length <= 2000 ? leftOnLine : leftOnLine[^2000..];
+        }
         executeMs = executeSw.ElapsedMilliseconds;
         // GroundAsync runs zero or more times inside ExecuteAsync; surfaces
         // its accumulated latency so per-step logs can show how much of the

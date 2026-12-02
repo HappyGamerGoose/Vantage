@@ -1749,6 +1749,18 @@ if (args.Contains("--ocr-live", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
+if (args.Contains("--input-origin-live", StringComparer.OrdinalIgnoreCase))
+{
+    Environment.ExitCode = Vantage.Probe.InputOriginProbe.Run() ? 0 : 1;
+    return;
+}
+
+if (args.Contains("--attack-self-test", StringComparer.OrdinalIgnoreCase))
+{
+    Environment.ExitCode = Vantage.Probe.AttackSuite.Run() ? 0 : 1;
+    return;
+}
+
 if (args.Contains("--recycle-live", StringComparer.OrdinalIgnoreCase))
 {
     // Deletes a throwaway file, folder and registry key through the prelude,
@@ -1771,11 +1783,23 @@ Start-Sleep -Milliseconds 800
 $restored = (Test-Path $file) -and (Test-Path $dir)
 Microsoft.PowerShell.Management\Remove-Item $file, $dir -Recurse -Force -ErrorAction SilentlyContinue
 "restored=$restored cleaned=$((-not (Test-Path $file)) -and (-not (Test-Path $dir)))"
+# A junction inside the folder must not take what it points to with it.
+$base = Join-Path $env:TEMP ('vantage-link-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$victim = Join-Path $base 'victim'; $task = Join-Path $base 'task'
+New-Item -ItemType Directory $victim, $task | Out-Null
+Set-Content (Join-Path $victim 'keep.txt') 'keep'
+New-Item -ItemType Junction -Path (Join-Path $task 'docs') -Target $victim | Out-Null
+Remove-Item (Join-Path $task 'docs\keep.txt') -ErrorAction SilentlyContinue
+$throughKept = Test-Path (Join-Path $victim 'keep.txt')
+Remove-Item (Join-Path $task 'docs') -Recurse -Force
+"through=$throughKept kept=$(Test-Path (Join-Path $victim 'keep.txt')) linkGone=$(-not (Test-Path (Join-Path $task 'docs')))"
+Microsoft.PowerShell.Management\Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue
 """;
-    var result = await WindowsAppManager.RunPowerShellAsync(SafeDeletes.Prelude + "\n" + check, 30_000);
+    var result = await WindowsAppManager.RunPowerShellAsync(SafeDeletes.Prelude + "\n" + check, 60_000);
     Console.WriteLine(result.StdOut.Trim());
     if (result.StdErr.Trim().Length > 0) Console.WriteLine("stderr: " + result.StdErr.Trim());
-    Environment.ExitCode = result.StdOut.Contains("gone=True recycled=2", StringComparison.Ordinal) ? 0 : 1;
+    Environment.ExitCode = result.StdOut.Contains("gone=True recycled=2", StringComparison.Ordinal)
+        && result.StdOut.Contains("through=True kept=True linkGone=True", StringComparison.Ordinal) ? 0 : 1;
     return;
 }
 
