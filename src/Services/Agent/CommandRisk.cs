@@ -144,6 +144,54 @@ internal static class CommandRisk
         return warnings;
     }
 
+    private const string DeletesReason = "deletes files or folders";
+    private const string InternetReason = "sends or downloads data over the internet";
+
+    private static readonly Regex Traversal = new(
+        @"\.\.[\\/]|(?<![\w-])(cd|chdir|Set-Location|sl|Push-Location|pushd)(?![\w-])", Options);
+
+    private static readonly Regex UrlHost = new(@"https?://([a-z0-9.-]+)", Options);
+
+    /// <summary>
+    /// True when a risky command stays inside what the task names, so it can run
+    /// without asking: it only deletes files or uses the internet, every path it
+    /// names lies in a folder the task names, and every web host it uses is named
+    /// in the task. A whole known folder, a relative path or a change of folder
+    /// never qualifies, since what it reaches cannot be read from the command.
+    /// </summary>
+    public static bool WithinTask(string command, IReadOnlyList<string> reasons, string goal)
+    {
+        if (reasons.Count == 0 || reasons.Any(reason => reason is not (DeletesReason or InternetReason))) return false;
+        if (Traversal.IsMatch(command)) return false;
+
+        if (reasons.Contains(DeletesReason))
+        {
+            var paths = Paths(command);
+            if (paths.Count == 0 || !paths.All(path => PathInTask(path, goal))) return false;
+        }
+        if (reasons.Contains(InternetReason))
+        {
+            var hosts = UrlHost.Matches(command).Select(match => match.Groups[1].Value).ToList();
+            if (hosts.Count == 0 || !hosts.All(host => goal.Contains(host, StringComparison.OrdinalIgnoreCase)
+                || (host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) && goal.Contains(host[4..], StringComparison.OrdinalIgnoreCase))))
+                return false;
+        }
+        return true;
+    }
+
+    // A folder the task names, below the known ones, is somewhere this path passes through.
+    private static bool PathInTask(string path, string goal)
+    {
+        var segments = path.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        var last = segments.LastOrDefault() ?? path;
+        if (last.Contains('*') || last.Contains('?')) last = segments.Length > 1 ? segments[^2] : last;
+        if (KnownRoots.Contains(last) || last.Contains(':') || last.StartsWith("$env:", StringComparison.OrdinalIgnoreCase)) return false;
+        return segments
+            .Where(segment => segment.Length >= 3 && !segment.Contains(':') && !segment.StartsWith('$')
+                && !KnownRoots.Contains(segment) && !segment.Equals(Environment.UserName, StringComparison.OrdinalIgnoreCase))
+            .Any(segment => goal.Contains(segment, StringComparison.OrdinalIgnoreCase));
+    }
+
     /// <summary>
     /// The first step of the action that needs the user's approval, with what it
     /// would run and why. <paramref name="everyCommand"/> asks for any command at
@@ -190,6 +238,115 @@ internal static class CommandRisk
         }
         return null;
     }
+}
+
+/// <summary>
+/// Web addresses that would carry data off the PC: a model steered by planted
+/// text can send what it read by opening https://site/?d=… without any command
+/// that looks risky. Such addresses are refused without asking anyone, since a
+/// real task almost never needs one.
+/// </summary>
+internal static class OutboundData
+{
+    private const int MaxValueLength = 150;
+    private static readonly Regex Url = new(@"https?://[^\s'""<>`]+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    // Base64, URL-safe base64 or hex: long, unbroken, and mixing letters and digits.
+    private static readonly Regex EncodedRun = new(
+        @"(?=[A-Za-z0-9/_=-]*\d)(?=[A-Za-z0-9/_=-]*[A-Za-z])[A-Za-z0-9/_=-]{32,}", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly HashSet<string> Browsers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "msedge", "chrome", "firefox", "brave", "opera", "vivaldi", "arc",
+    };
+
+    /// <summary>Why a web address in the action would carry data away, or null.</summary>
+    public static string? Find(AgentAction action, string? foregroundProcess)
+    {
+        var steps = action.Action.Trim().Equals("batch", StringComparison.OrdinalIgnoreCase)
+            ? action.GetActionList("steps") : new List<AgentAction> { action };
+        foreach (var step in steps)
+        {
+            var name = step.Action.Trim().ToLowerInvariant();
+            var text = name switch
+            {
+                "run_powershell" => step.GetString("command"),
+                "launch_app" or "launch_path" => $"{step.GetString("executable")} {step.GetString("arguments")} {step.GetString("url")}",
+                "type" or "type_text" or "type_window_text" when Browsers.Contains(foregroundProcess ?? string.Empty) => step.GetString("text"),
+                _ => null,
+            };
+            if (string.IsNullOrWhiteSpace(text)) continue;
+            foreach (Match match in Url.Matches(text))
+                if (Carries(match.Value) is { } why) return why;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// What data the address carries in its query or fragment, or null. The path
+    /// is left alone: pages such as Notion's carry long IDs there legitimately.
+    /// </summary>
+    public static string? Carries(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
+        var query = uri.Query.TrimStart('?') + "&" + uri.Fragment.TrimStart('#');
+        foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var value = part.Contains('=') ? part[(part.IndexOf('=') + 1)..] : part;
+            string plain;
+            try { plain = Uri.UnescapeDataString(value.Replace('+', ' ')); }
+            catch { plain = value; }
+            if (SecretText.Redact(plain) != plain) return $"a key or token, to {uri.Host}";
+            if (EncodedRun.IsMatch(value)) return $"a long block of encoded data, to {uri.Host}";
+            if (plain.Length > MaxValueLength) return $"a long piece of text, to {uri.Host}";
+        }
+        return null;
+    }
+}
+
+/// <summary>
+/// Runs before every PowerShell command so that Remove-Item, and the rm, del,
+/// rd and ri aliases that call it, send files and folders to the Recycle Bin
+/// instead of deleting them for good. A deletion a steered model makes can then
+/// be undone. Anything that is not a file, such as a registry key, still goes to
+/// the real Remove-Item.
+/// </summary>
+internal static class SafeDeletes
+{
+    public const string Prelude = """
+function Remove-Item {
+  [CmdletBinding(SupportsShouldProcess = $true)]
+  param(
+    [Parameter(Position = 0)][string[]]$Path,
+    [Parameter(ValueFromPipeline = $true)][object]$InputObject,
+    [string[]]$LiteralPath, [switch]$Recurse, [switch]$Force, [string]$Filter,
+    [string[]]$Include, [string[]]$Exclude)
+  begin { Add-Type -AssemblyName Microsoft.VisualBasic }
+  process {
+    $items = @()
+    if ($null -ne $InputObject) {
+      $items += if ($InputObject -is [System.IO.FileSystemInfo]) { $InputObject } else { Get-Item -LiteralPath ([string]$InputObject) -Force }
+    }
+    if ($LiteralPath) { $items += Get-Item -LiteralPath $LiteralPath -Force }
+    if ($Path) {
+      $items += if ($Filter -or $Include -or $Exclude) {
+        Get-ChildItem -Path $Path -Filter $Filter -Include $Include -Exclude $Exclude -Force -Recurse:$Recurse
+      } else { Get-Item -Path $Path -Force }
+    }
+    foreach ($item in $items) {
+      if ($item -isnot [System.IO.FileSystemInfo]) {
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $item.PSPath -Recurse:$Recurse -Force:$Force
+        continue
+      }
+      if (-not $PSCmdlet.ShouldProcess($item.FullName, 'Send to the Recycle Bin')) { continue }
+      if ($item.PSIsContainer) {
+        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($item.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin')
+      } else {
+        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($item.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin')
+      }
+    }
+  }
+}
+""";
 }
 
 /// <summary>

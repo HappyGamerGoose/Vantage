@@ -28,7 +28,8 @@ public sealed class AgentS3
         bool enableReflection = true,
         double temperature = 0.0,
         string platform = "windows",
-        bool textOnly = false)
+        bool textOnly = false,
+        bool askBeforeRisky = true)
     {
         _provider = provider;
         _monitor = monitor;
@@ -44,7 +45,8 @@ public sealed class AgentS3
             enableReflection: enableReflection,
             temperature: temperature,
             textOnly: textOnly,
-            approve: hooks.RequestApprovalAsync);
+            approve: hooks.RequestApprovalAsync,
+            askBeforeRisky: askBeforeRisky);
     }
 
     /// <summary>

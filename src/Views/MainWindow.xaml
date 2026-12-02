@@ -1266,6 +1266,23 @@
                                 </StackPanel>
                             </Border>
 
+                            <TextBlock Style="{StaticResource GroupLabelStyle}" Text="Safety" />
+                            <Border Style="{StaticResource SectionCard}">
+                                <Grid Padding="18,14" ColumnSpacing="16">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Spacing="2" VerticalAlignment="Center">
+                                        <TextBlock Style="{StaticResource RowTitleStyle}" Text="Ask before risky commands" />
+                                        <TextBlock Style="{StaticResource RowDescriptionStyle}" TextWrapping="Wrap"
+                                                   Text="Vantage pauses for you before a command reaches outside your task, such as deleting other files, changing settings or using a site your task doesn't name. Turn off for unattended runs: deletions still go to the Recycle Bin, data is never sent out in web addresses, and if a page tries to give Vantage orders, risky commands are refused." />
+                                    </StackPanel>
+                                    <ToggleSwitch x:Name="AskBeforeRiskySwitch" Grid.Column="1" VerticalAlignment="Center" OnContent="" OffContent=""
+                                                  Loaded="AskBeforeRiskySwitch_Loaded" Toggled="AskBeforeRiskySwitch_Toggled" />
+                                </Grid>
+                            </Border>
+
                             <TextBlock Style="{StaticResource GroupLabelStyle}" Text="Data" />
                             <Border Style="{StaticResource SectionCard}">
                                 <Grid Padding="18,14" ColumnSpacing="16">

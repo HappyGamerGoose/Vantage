@@ -306,6 +306,15 @@ public sealed partial class MainWindow
         UpdateSidebarVisibility(animate: false);
     }
 
+    /// <summary>On by default; off lets risky commands run without a prompt for unattended runs.</summary>
+    internal const string AskBeforeRiskyKey = "AskBeforeRiskyCommands";
+
+    private void AskBeforeRiskySwitch_Loaded(object sender, Microsoft.UI.Xaml.RoutedEventArgs e) =>
+        AskBeforeRiskySwitch.IsOn = LocalPreferences.GetBool(AskBeforeRiskyKey, true);
+
+    private void AskBeforeRiskySwitch_Toggled(object sender, Microsoft.UI.Xaml.RoutedEventArgs e) =>
+        LocalPreferences.SetBool(AskBeforeRiskyKey, AskBeforeRiskySwitch.IsOn);
+
     private bool GetSetting(string key, bool defaultValue)
     {
         return LocalPreferences.GetBool(key, defaultValue);

@@ -189,7 +189,8 @@ public sealed partial class MainWindow
                 taskContextKey: conversation.Id,
                 enableReflection: true,
                 temperature: 0.0,
-                textOnly: textOnly);
+                textOnly: textOnly,
+                askBeforeRisky: LocalPreferences.GetBool(AskBeforeRiskyKey, true));
 
             var request = conversation.Messages.LastOrDefault(m => m.Role.Equals("user", StringComparison.OrdinalIgnoreCase));
             var result = await agentS3.RunAsync(

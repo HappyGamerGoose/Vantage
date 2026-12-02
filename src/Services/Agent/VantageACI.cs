@@ -1265,8 +1265,9 @@ public sealed class VantageACI
 
         var timeout = action.GetInt("timeout_seconds");
         var timeoutSeconds = Math.Clamp(timeout is > 0 ? timeout.Value : 30, 1, 600);
+        // Deletions go to the Recycle Bin, so one a steered model makes can be undone.
         var r = await WindowsAppManager.RunPowerShellAsync(
-            command,
+            SafeDeletes.Prelude + "\n" + command,
             timeoutMs: timeoutSeconds * 1000,
             ct);
 
