@@ -443,31 +443,23 @@ public static class ActionVerifier
 
     // ────────────────────────── parsers ──────────────────────────
 
-    private static bool TryReadCoords(JsonElement args, out int x, out int y)
-    {
-        x = y = 0;
-        if (args.ValueKind != JsonValueKind.Object) return false;
-        if (args.TryGetProperty("x", out var xe) && xe.TryGetInt32(out var xi)) x = xi;
-        else if (args.TryGetProperty("coordinate_x", out xe) && xe.TryGetInt32(out xi)) x = xi;
-        else if (args.TryGetProperty("target_x", out xe) && xe.TryGetInt32(out xi)) x = xi;
-        else return false;
-        if (args.TryGetProperty("y", out var ye) && ye.TryGetInt32(out var yi)) y = yi;
-        else if (args.TryGetProperty("coordinate_y", out ye) && ye.TryGetInt32(out yi)) y = yi;
-        else if (args.TryGetProperty("target_y", out ye) && ye.TryGetInt32(out yi)) y = yi;
-        else return false;
-        return true;
-    }
+    private static bool TryReadCoords(JsonElement args, out int x, out int y) =>
+        TryReadPair(args, new[] { "x", "coordinate_x", "target_x" }, new[] { "y", "coordinate_y", "target_y" }, out x, out y);
 
-    private static bool TryReadDragEnd(JsonElement args, out int x, out int y)
+    private static bool TryReadDragEnd(JsonElement args, out int x, out int y) =>
+        TryReadPair(args, new[] { "to_x", "end_x" }, new[] { "to_y", "end_y" }, out x, out y);
+
+    // The first of each list that holds a number, read as the dispatcher reads
+    // it. TryGetInt32 throws on a value that is not a number, such as "500".
+    private static bool TryReadPair(JsonElement args, string[] xNames, string[] yNames, out int x, out int y)
     {
         x = y = 0;
         if (args.ValueKind != JsonValueKind.Object) return false;
-        if (args.TryGetProperty("to_x", out var xe) && xe.TryGetInt32(out var xi)) x = xi;
-        else if (args.TryGetProperty("end_x", out xe) && xe.TryGetInt32(out xi)) x = xi;
-        else return false;
-        if (args.TryGetProperty("to_y", out var ye) && ye.TryGetInt32(out var yi)) y = yi;
-        else if (args.TryGetProperty("end_y", out ye) && ye.TryGetInt32(out yi)) y = yi;
-        else return false;
+        int? First(string[] names) => names
+            .Select(name => args.TryGetProperty(name, out var value) ? AgentAction.WholeNumber(value) : null)
+            .FirstOrDefault(number => number is not null);
+        if (First(xNames) is not { } foundX || First(yNames) is not { } foundY) return false;
+        (x, y) = (foundX, foundY);
         return true;
     }
 

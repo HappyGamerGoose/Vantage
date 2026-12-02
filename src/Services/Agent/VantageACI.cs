@@ -993,9 +993,20 @@ public sealed class VantageACI
             || stripped.Contains("no location", StringComparison.OrdinalIgnoreCase))
             return null;
 
-        var nums = Regex.Matches(resp, @"\d+");
+        return ParseVisionPoint(resp);
+    }
+
+    /// <summary>
+    /// The first two numbers in a grounding reply. Read as bare digit runs, an
+    /// answer of "512.5 300" was taken as (512, 5), far from the target.
+    /// </summary>
+    internal static (int X, int Y)? ParseVisionPoint(string reply)
+    {
+        var nums = Regex.Matches(reply, @"\d+(?:\.\d+)?");
         if (nums.Count < 2) return null;
-        return (int.Parse(nums[0].Value), int.Parse(nums[1].Value));
+        static int Whole(string number) =>
+            (int)Math.Min(Math.Round(double.Parse(number, System.Globalization.CultureInfo.InvariantCulture), MidpointRounding.AwayFromZero), int.MaxValue);
+        return (Whole(nums[0].Value), Whole(nums[1].Value));
     }
 
     /// <summary>
@@ -1561,14 +1572,25 @@ public sealed class VantageACI
     private static string Truncate(string s, int n) =>
         s.Length <= n ? s : s.Substring(0, n) + "…";
 
-    /// <param name="asSource">What of the note counts as a source of values, when not all of it does.</param>
-    /// <summary>How many notes tools have added in this run, so each is checked once.</summary>
-    public long NotesAdded { get; private set; }
+    // Notes tools added since the worker last checked them for planted orders.
+    // Kept apart from Notes, where the model's own saved facts also go, so a
+    // fact saved after a tool's note cannot push that note out of the check.
+    private readonly List<string> _unscannedNotes = new();
 
+    /// <summary>Every note a tool added since the last call, each returned once.</summary>
+    public List<string> TakeUnscannedNotes()
+    {
+        var notes = _unscannedNotes.ToList();
+        _unscannedNotes.Clear();
+        return notes;
+    }
+
+    /// <param name="asSource">What of the note counts as a source of values, when not all of it does.</param>
     private void AddNote(string note, string? asSource = null)
     {
         if (string.IsNullOrWhiteSpace(note)) return;
-        NotesAdded++;
+        _unscannedNotes.Add(Truncate(note, 4_000));
+        if (_unscannedNotes.Count > 64) _unscannedNotes.RemoveRange(0, _unscannedNotes.Count - 64);
         _toolOutput.Add(Truncate(asSource ?? note, 4_000));
         if (_toolOutput.Count > 32) _toolOutput.RemoveAt(0);
         Notes.Add(Truncate(note, 4_000));

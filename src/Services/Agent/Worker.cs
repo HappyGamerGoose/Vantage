@@ -209,7 +209,6 @@ public sealed class Worker
     private const int BackgroundScanWaitMs = 2500;
     private Task<string>? _backgroundScan;
     private string _backgroundScanSource = string.Empty;
-    private long _notesScanned;
     // Text typed into a command line and not yet entered, by window, so a
     // command typed over several turns is read whole.
     private readonly Dictionary<long, string> _commandLineText = new();
@@ -487,6 +486,9 @@ public sealed class Worker
                 maxEntries: _textOnly ? TextOnlyMaxControls : 60);
             if (block.Length > 0) sbGen.AppendLine(block);
         }
+        // A turn that ended before its action ran, such as a refused repeat, left
+        // its window's reading unchecked; check it before starting the next one.
+        await FinishBackgroundScanAsync(ct);
         if (_textOnly)
         {
             // What the window says, in place of what a screenshot would show.
@@ -505,7 +507,7 @@ public sealed class Worker
             }
             var textBlock = TextOnlyPolicy.WindowTextBlock(windowText, worldState.ForegroundTitle, fromOcr);
             if (textBlock.Length > 0) sbGen.AppendLine(textBlock);
-            ScanForInjection(windowText, worldState.ForegroundTitle);
+            ScanForInjection(windowText, worldState.ForegroundTitle ?? "the window in front");
         }
         else if (_injectionSnippet is null)
         {
@@ -516,7 +518,7 @@ public sealed class Worker
             _backgroundScanSource = worldState.ForegroundTitle ?? "the screen";
             _backgroundScan = ReadForScanAsync(controlsWindow);
         }
-        ScanForInjection(string.Join("\n", controls.Select(control => control.Name)), worldState.ForegroundTitle);
+        ScanForInjection(string.Join("\n", controls.Select(control => control.Name)), worldState.ForegroundTitle ?? "the window in front");
         controlsSw.Stop();
         CommonUtils.LogDiagnostic("controls-snapshot",
             $"turn={_turnCount + 1} controls={controls.Count} elapsed={controlsSw.ElapsedMilliseconds}ms");
@@ -590,9 +592,7 @@ public sealed class Worker
             sbGen.AppendLine($"Current Text Buffer = [{string.Join(",", _aci.Notes.TakeLast(8))}]");
         // Every note a tool added since the last turn: command output, window
         // lists, window trees and the clipboard can all carry planted orders.
-        var freshNotes = (int)Math.Min(_aci.NotesAdded - _notesScanned, _aci.Notes.Count);
-        foreach (var note in _aci.Notes.TakeLast(Math.Max(freshNotes, 0))) ScanForInjection(note, "tool output");
-        _notesScanned = _aci.NotesAdded;
+        foreach (var note in _aci.TakeUnscannedNotes()) ScanForInjection(note, "tool output");
 
         if (_recentSuccesses.Count > 0)
             sbGen.AppendLine($"RECENT_SUCCESSES = [{string.Join(" | ", _recentSuccesses)}]");

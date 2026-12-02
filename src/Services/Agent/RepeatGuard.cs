@@ -82,7 +82,7 @@ internal sealed class RepeatGuard
     private static void AppendFields(StringBuilder key, JsonElement element, IReadOnlyList<UiControl> controls, bool topLevel)
     {
         var control = element.TryGetProperty("control", out var number)
-            && number.ValueKind == JsonValueKind.Number && number.TryGetInt32(out var index)
+            && AgentAction.WholeNumber(number) is { } index
             && index >= 0 && index < controls.Count
                 ? controls[index]
                 : null;

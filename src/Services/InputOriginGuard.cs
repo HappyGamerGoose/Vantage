@@ -83,6 +83,18 @@ internal sealed class InputOriginGuard : IDisposable
     private bool _sawMove;
     private int _moveX;
     private int _moveY;
+    // When the user last pressed or released a key or button, and which, so an
+    // Allow that comes long after it, or from a key that cannot press a button,
+    // is not taken as theirs.
+    private long _lastUserTick;
+    private volatile uint _lastUserKey;
+    private volatile int _lastUserButton;
+    private const uint VK_RETURN = 0x0D;
+    private const uint VK_SPACE = 0x20;
+    private const int WM_LBUTTONUP = 0x0202;
+    // A button is clicked as the key or mouse button goes down or up, so the
+    // Allow follows the user's input within moments.
+    private const long RecentMs = 1000;
 
     public InputOriginGuard()
     {
@@ -111,6 +123,11 @@ internal sealed class InputOriginGuard : IDisposable
         if (ProgramPresses > 0) return "A program sent input to this dialog while it was open, so Allow is off for this step.";
         if (!_sawPress) return "Allow was pressed without any mouse or keyboard input, so it did not come from you. Click Allow once yourself.";
         if (_lastPressFromProgram) return "That Allow came from a program, not from your own mouse or keyboard, so it was ignored.";
+        // Something can press Allow through UI Automation without any input, at
+        // any time after the user clicked elsewhere in the dialog or pressed Tab.
+        if (Environment.TickCount64 - Interlocked.Read(ref _lastUserTick) > RecentMs
+            || (_lastPressWasMouse ? _lastUserButton is not (WM_LBUTTONDOWN or WM_LBUTTONUP) : _lastUserKey is not (VK_RETURN or VK_SPACE)))
+            return "Allow was not clicked or pressed by you just then, so it was ignored. Click Allow yourself, or select it and press Enter.";
         if (_lastPressWasMouse && _lastMouseJumped)
             return "The pointer was moved onto Allow by something other than your mouse, so the click was ignored. Move the pointer to Allow and click again.";
         if (!_lastPressWasMouse && !_navigated)
@@ -125,7 +142,12 @@ internal sealed class InputOriginGuard : IDisposable
             var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
             var injected = (info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0;
             if (injected) Interlocked.Increment(ref _programInputs);
-            else if ((info.flags & LLKHF_UP) == 0 && info.vkCode is 0x09 or (>= 0x25 and <= 0x28)) _navigated = true;
+            else
+            {
+                if ((info.flags & LLKHF_UP) == 0 && info.vkCode is 0x09 or (>= 0x25 and <= 0x28)) _navigated = true;
+                _lastUserKey = info.vkCode;
+                Interlocked.Exchange(ref _lastUserTick, Environment.TickCount64);
+            }
             _sawPress = true;
             _lastPressFromProgram = injected;
             _lastPressWasMouse = false;
@@ -153,6 +175,11 @@ internal sealed class InputOriginGuard : IDisposable
             else if (message is not (WM_MOUSEWHEEL or WM_MOUSEHWHEEL))
             {
                 if (injected) Interlocked.Increment(ref _programInputs);
+                else
+                {
+                    _lastUserButton = message;
+                    Interlocked.Exchange(ref _lastUserTick, Environment.TickCount64);
+                }
                 if (message is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN)
                 {
                     // A pointer moved by a program, as SetCursorPos does, sends no move

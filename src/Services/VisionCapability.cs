@@ -51,9 +51,12 @@ public sealed class VisionCapability
         if (provider.VisionOverride == VisionOverride.ForceNo)  return VisionVerdict.No;
         if (provider.VisionOverride == VisionOverride.ForceYes) return VisionVerdict.Yes;
 
+        // A name that says it takes images is believed before the text-only
+        // families: NVIDIA's llama-3.1-nemotron-nano-vl matched "llama-3.1-"
+        // and ran without screenshots although it reads them.
+        if (HasGenericVisionMarker(model)) return VisionVerdict.Yes;
         if (IsKnownTextOnly(model)) return VisionVerdict.No;
         if (IsKnownVisionModel(model)) return VisionVerdict.Yes;
-        if (HasGenericVisionMarker(model)) return VisionVerdict.Yes;
 
         // Empty/unknown → optimistic so custom providers get a chance.
         return string.IsNullOrWhiteSpace(model) ? VisionVerdict.No : VisionVerdict.Unknown;

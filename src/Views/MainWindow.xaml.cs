@@ -40,11 +40,15 @@ public sealed partial class MainWindow : Window
     private CancellationTokenSource? _agentRunCts;
     private long _responseRequestVersion;
     private bool _loaded;
+    private bool _settingsRecovered;
     private const string SelectedModelSettingKey = "SelectedModel";
 
     public MainWindow()
     {
         App.LogStartup("MainWindow constructor starting");
+        // Before anything reads the settings: a run that never ended may have
+        // left them changed by something other than Vantage.
+        _settingsRecovered = RunSnapshot.RecoverUnfinishedRun();
         InitializeComponent();
         App.LogStartup("MainWindow XAML initialized");
 
@@ -197,5 +201,24 @@ public sealed partial class MainWindow : Window
         ShowPage("chat", animate: false);
 
         RestoreComposerFocus();
+
+        if (_settingsRecovered)
+        {
+            _settingsRecovered = false;
+            var notice = new ContentDialog
+            {
+                Title = "Settings put back",
+                Content = new TextBlock
+                {
+                    Text = "The last task ended before Vantage could finish it, and Vantage's settings or providers had been changed by something other than Vantage, so they were put back to how they were when that task started.",
+                    TextWrapping = TextWrapping.Wrap,
+                },
+                CloseButtonText = "OK",
+                XamlRoot = RootGrid.XamlRoot,
+            };
+            DialogStyle.Apply(notice, RootGrid);
+            try { await notice.ShowAsync(); }
+            catch (Exception ex) { CommonUtils.LogDiagnostic("settings-recovered-notice-failed", ex.Message); }
+        }
     }
 }

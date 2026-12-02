@@ -75,6 +75,53 @@ public abstract class LMMEngine
             body: $"payload-size={body.Length} bytes limit={MaxBodyBytes} bytes");
     }
 
+    /// <summary>
+    /// A successful reply's body. Some gateways answer 200 with an error, a
+    /// web page or nothing at all, which surfaced as "The given key was not
+    /// present in the dictionary" or a JSON parse message.
+    /// </summary>
+    protected static JsonDocument ParseReply(string body, string source)
+    {
+        try
+        {
+            return JsonDocument.Parse(body);
+        }
+        catch (JsonException)
+        {
+            throw NoAnswer(body, source);
+        }
+    }
+
+    /// <summary>The error for a successful reply that holds no answer. Not a provider
+    /// error, so the caller still retries it like any other failed attempt.</summary>
+    protected static InvalidDataException NoAnswer(string body, string source)
+    {
+        CommonUtils.LogDiagnostic("llm-reply-without-answer", $"source={source} body={(body.Length > 2_000 ? body[..2_000] + "…" : body)}");
+        return new InvalidDataException(LmmErrorClassifier.ExtractMessage(body) is { } said
+            ? $"The provider replied without an answer: {said}"
+            : string.IsNullOrWhiteSpace(body)
+                ? "The provider sent back an empty reply."
+                : "The provider's reply was not in the expected form, so it held no answer.");
+    }
+
+    /// <summary>
+    /// Providers reject an empty text block, which an empty model reply kept in
+    /// the history would otherwise send on every later turn: Anthropic refuses
+    /// it, and Kimi on Azure answered 422 and ended the run.
+    /// </summary>
+    internal static void FillEmptyText(IEnumerable<JsonNode?> messages)
+    {
+        foreach (var message in messages.OfType<JsonObject>())
+        {
+            if (message["content"] is not JsonArray content) continue;
+            foreach (var block in content.OfType<JsonObject>())
+            {
+                if (block["type"]?.GetValue<string>() == "text" && string.IsNullOrWhiteSpace(block["text"]?.GetValue<string>()))
+                    block["text"] = "(empty)";
+            }
+        }
+    }
+
     public static LMMEngine Create(Vantage.Models.Provider provider)
     {
         if (string.IsNullOrWhiteSpace(provider.BaseUrl))
@@ -108,23 +155,6 @@ public sealed class AnthropicEngine : LMMEngine
     {
         var root = baseUrl.Trim().TrimEnd('/');
         return root.EndsWith("/v1", StringComparison.OrdinalIgnoreCase) ? root[..^3] : root;
-    }
-
-    /// <summary>
-    /// Anthropic rejects an empty text block, which an empty model reply kept in
-    /// the history would otherwise send on every later turn.
-    /// </summary>
-    internal static void FillEmptyText(IEnumerable<JsonNode?> messages)
-    {
-        foreach (var message in messages.OfType<JsonObject>())
-        {
-            if (message["content"] is not JsonArray content) continue;
-            foreach (var block in content.OfType<JsonObject>())
-            {
-                if (block["type"]?.GetValue<string>() == "text" && string.IsNullOrWhiteSpace(block["text"]?.GetValue<string>()))
-                    block["text"] = "(empty)";
-            }
-        }
     }
 
     public override async Task<LmmResponse> GenerateAsync(LmmRequest request, CancellationToken ct)
@@ -197,17 +227,21 @@ public sealed class AnthropicEngine : LMMEngine
                     bodyText);
             }
 
-            using var doc = JsonDocument.Parse(bodyText);
+            using var doc = ParseReply(bodyText, "Anthropic");
             var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Array)
+                throw NoAnswer(bodyText, "Anthropic");
             var sbText = new StringBuilder();
             string? thinking = null;
-            foreach (var block in root.GetProperty("content").EnumerateArray())
+            foreach (var block in content.EnumerateArray())
             {
-                var type = block.GetProperty("type").GetString();
-                if (type == "thinking")
-                    thinking = block.GetProperty("thinking").GetString();
-                else if (type == "text")
-                    sbText.AppendLine(block.GetProperty("text").GetString());
+                if (block.ValueKind != JsonValueKind.Object) continue;
+                var type = block.TryGetProperty("type", out var kind) && kind.ValueKind == JsonValueKind.String ? kind.GetString() : null;
+                if (type == "thinking" && block.TryGetProperty("thinking", out var thought) && thought.ValueKind == JsonValueKind.String)
+                    thinking = thought.GetString();
+                else if (type == "text" && block.TryGetProperty("text", out var said) && said.ValueKind == JsonValueKind.String)
+                    sbText.AppendLine(said.GetString());
             }
             var usage = root.TryGetProperty("usage", out var u) ? u : default;
             var text = sbText.ToString().Trim();
@@ -222,7 +256,8 @@ public sealed class AnthropicEngine : LMMEngine
                 Text        = text,
                 Thinking    = thinking,
                 InputTokens = InputTokensUsed(usage),
-                OutputTokens= usage.ValueKind != JsonValueKind.Undefined ? usage.GetProperty("output_tokens").GetInt32() : 0,
+                OutputTokens= usage.ValueKind == JsonValueKind.Object && usage.TryGetProperty("output_tokens", out var output)
+                              && output.ValueKind == JsonValueKind.Number && output.TryGetInt32(out var outputCount) ? outputCount : 0,
                 CutOff      = root.TryGetProperty("stop_reason", out var stop) && stop.ValueKind == JsonValueKind.String && stop.GetString() == "max_tokens",
             };
         }
@@ -249,7 +284,7 @@ public sealed class AnthropicEngine : LMMEngine
         var total = 0;
         foreach (var field in new[] { "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens" })
         {
-            if (usage.TryGetProperty(field, out var count) && count.ValueKind == JsonValueKind.Number) total += count.GetInt32();
+            if (usage.TryGetProperty(field, out var count) && count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out var tokens)) total += tokens;
         }
         return total;
     }
@@ -443,6 +478,7 @@ public sealed class OpenAICompatEngine : LMMEngine
             ["model"]       = request.Model,
             ["messages"]    = new JsonArray(request.Messages.Select(m => m.DeepClone()).ToArray())
         };
+        FillEmptyText(body["messages"]!.AsArray());
         body[UseMaxCompletionTokens.ContainsKey(parameterKey) ? "max_completion_tokens" : "max_tokens"] = maxTokens;
         if (!OmitTemperature.ContainsKey(parameterKey)) body["temperature"] = request.Temperature;
         if (suppressThinking)
@@ -495,13 +531,17 @@ public sealed class OpenAICompatEngine : LMMEngine
                     bodyText);
             }
 
-            using var doc = JsonDocument.Parse(bodyText);
+            using var doc = ParseReply(bodyText, BaseUrl);
             var root = doc.RootElement;
-            var choice = root.GetProperty("choices")[0];
-            var msg    = choice.GetProperty("message");
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array
+                || choices.GetArrayLength() == 0 || choices[0].ValueKind != JsonValueKind.Object
+                || !choices[0].TryGetProperty("message", out var msg) || msg.ValueKind != JsonValueKind.Object)
+                throw NoAnswer(bodyText, BaseUrl);
+            var choice = choices[0];
             var text   = msg.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String
                 ? c.GetString() ?? "" : "";
-            var finish = choice.TryGetProperty("finish_reason", out var fr) ? fr.GetString() : "?";
+            var finish = choice.TryGetProperty("finish_reason", out var fr) && fr.ValueKind == JsonValueKind.String ? fr.GetString() : "?";
 
             if (string.IsNullOrWhiteSpace(text))
             {
@@ -512,8 +552,8 @@ public sealed class OpenAICompatEngine : LMMEngine
             int inTok = 0, outTok = 0, thinkingTok = 0;
             if (root.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
             {
-                if (u.TryGetProperty("prompt_tokens", out var pt) && pt.ValueKind == JsonValueKind.Number) inTok = pt.GetInt32();
-                if (u.TryGetProperty("completion_tokens", out var ct2) && ct2.ValueKind == JsonValueKind.Number) outTok = ct2.GetInt32();
+                if (u.TryGetProperty("prompt_tokens", out var pt) && pt.ValueKind == JsonValueKind.Number && pt.TryGetInt32(out var prompt)) inTok = prompt;
+                if (u.TryGetProperty("completion_tokens", out var ct2) && ct2.ValueKind == JsonValueKind.Number && ct2.TryGetInt32(out var completion)) outTok = completion;
                 thinkingTok = HiddenThinkingTokens(u);
             }
 

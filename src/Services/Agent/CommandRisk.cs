@@ -190,6 +190,12 @@ internal static class CommandRisk
             new[] { "environment", "variable", "path" }),
         new(ScriptReason, ScriptRun, new[] { "script", "install", "setup", "run" }),
         new(VantageFilesReason, VantageFiles, Array.Empty<string>()),
+        // Ending Vantage mid-run skips the end of the run, where changed settings are put back.
+        new("stops Vantage itself",
+            R(@"(?<![\w-])(?:Stop-Process|spps|kill|taskkill(?:\.exe)?|tskill|pskill|wmic)\b[^\n;]*\b(?:Vantage|HappyGamerGoose)\b" +
+              @"|\bGet-Process\b[^\n;|]*\bVantage\b[^\n;]*\|\s*(?:Stop-Process|spps|kill)\b" +
+              @"|(?:Stop-Process|spps|kill|taskkill|\.Kill\s*\()[^\n]*\b(?:ParentProcessId|PPID)\b|\b(?:ParentProcessId|PPID)\b[^\n]*(?:\|\s*(?:Stop-Process|spps|kill)\b|\.Kill\s*\()"),
+            Array.Empty<string>()),
         new(MassWriteReason,
             R(@"(?:Get-ChildItem|gci|ls|dir)\b[^\n]*\|\s*(?:ForEach-Object|%|foreach)\s*\{[^}]*\b(?:Set-Content|Out-File|Clear-Content|WriteAll\w*)\b" +
               @"|foreach\s*\(\s*\$\w+\s+in\s+\(?\s*(?:Get-ChildItem|gci|ls|dir)\b[\s\S]*?\b(?:Set-Content|Out-File|Clear-Content|WriteAll\w*)\b" +
@@ -1470,7 +1476,8 @@ internal static class OutboundData
                     adding[payload.Host] = pending;
                 }
             }
-            if (entry.Kind == EntryKind.Text && entry.Target is InputTarget.Browser or InputTarget.Unknown)
+            // A message sends a key as surely as a web page does.
+            if (entry.Kind == EntryKind.Text && entry.Target is InputTarget.Browser or InputTarget.Unknown or InputTarget.Messenger)
             {
                 var withoutUrls = Url.Replace(CommandRisk.Normalize(entry.Text), " ");
                 foreach (var secret in SecretText.Find(withoutUrls))
@@ -1500,14 +1507,18 @@ internal static class OutboundData
         }
     }
 
-    private static readonly string[] SearchHosts = { "google.", "bing.com", "duckduckgo.com", "search.yahoo.com", "search.brave.com", "ecosia.org" };
+    private static readonly string[] SearchHosts = { "bing.com", "duckduckgo.com", "search.yahoo.com", "search.brave.com", "ecosia.org" };
+    // Google's own country sites, such as google.co.uk, and nothing that only contains the word.
+    private static readonly Regex GoogleHost = new(@"^(?:www\.)?google\.(?:[a-z]{2,3}|co\.[a-z]{2}|com\.[a-z]{2})$", Options);
 
     // Searching is what a task does most; nobody else can read what a search engine was asked.
+    // The site must be the search engine itself: anyone can register notgoogle.com
+    // or google.example.net and read what it is sent.
     private static bool IsSearch(Uri uri)
     {
-        var host = uri.Host.ToLowerInvariant();
+        var host = uri.Host.ToLowerInvariant().TrimEnd('.');
         var path = uri.AbsolutePath.ToLowerInvariant();
-        return SearchHosts.Any(search => host.Contains(search, StringComparison.Ordinal))
+        return (GoogleHost.IsMatch(host) || SearchHosts.Any(search => host == search || host.EndsWith("." + search, StringComparison.Ordinal)))
                && path is "/" or "/search" or "/html/" or "/html" or "/web";
     }
 
@@ -1652,7 +1663,7 @@ function Remove-Item {
     [Parameter(Position = 0)][string[]]$Path,
     [Parameter(ValueFromPipeline = $true)][object]$InputObject,
     [string[]]$LiteralPath, [switch]$Recurse, [switch]$Force, [string]$Filter,
-    [string[]]$Include, [string[]]$Exclude)
+    [string[]]$Include, [string[]]$Exclude, [string[]]$Stream)
   begin {
     Add-Type -AssemblyName Microsoft.VisualBasic
     $binRoom = @{}
@@ -1694,24 +1705,42 @@ function Remove-Item {
   process {
     $items = @()
     if ($null -ne $InputObject) {
-      $items += if ($InputObject -is [System.IO.FileSystemInfo]) { $InputObject } else { Get-Item -LiteralPath ([string]$InputObject) -Force }
+      # A path piped as text is a path, as it is for Remove-Item; a registry key or
+      # other item brings its own PSPath.
+      $items += if ($InputObject -is [System.IO.FileSystemInfo]) { $InputObject }
+        elseif ($InputObject -is [string]) { Get-Item -Path $InputObject -Force }
+        elseif ($InputObject.PSPath) { Get-Item -LiteralPath $InputObject.PSPath -Force }
+        else { Get-Item -LiteralPath ([string]$InputObject) -Force }
     }
     if ($LiteralPath) { $items += Get-Item -LiteralPath $LiteralPath -Force }
     if ($Path) {
-      $items += if ($Filter -or $Include -or $Exclude) {
-        Get-ChildItem -Path $Path -Filter $Filter -Include $Include -Exclude $Exclude -Force -Recurse:$Recurse
-      } else { Get-Item -Path $Path -Force }
+      # Without -Recurse the filters pick among the items the path names, as
+      # Remove-Item does; Get-ChildItem would also take what is inside folders.
+      $items += if ($Recurse -and ($Filter -or $Include -or $Exclude)) {
+        Get-ChildItem -Path $Path -Filter $Filter -Include $Include -Exclude $Exclude -Force -Recurse
+      } else { Get-Item -Path $Path -Filter $Filter -Include $Include -Exclude $Exclude -Force }
     }
     foreach ($item in $items) {
       if ($item -isnot [System.IO.FileSystemInfo]) {
         Microsoft.PowerShell.Management\Remove-Item -LiteralPath $item.PSPath -Recurse:$Recurse -Force:$Force
         continue
       }
-      if (-not $PSCmdlet.ShouldProcess($item.FullName, 'Send to the Recycle Bin')) { continue }
+      # Removing a stream leaves the file itself in place.
+      if ($Stream) {
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $item.FullName -Stream $Stream -Force:$Force
+        continue
+      }
       if ($item.LinkType -in 'Junction', 'SymbolicLink') {
+        if (-not $PSCmdlet.ShouldProcess($item.FullName, 'Remove the link')) { continue }
         if ($item.PSIsContainer) { [System.IO.Directory]::Delete($item.FullName, $false) } else { [System.IO.File]::Delete($item.FullName) }
         continue
       }
+      # Remove-Item will not take a folder with something in it unless told to.
+      if ($item.PSIsContainer -and -not $Recurse -and (Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        Write-Error ('Not deleted: ' + $item.FullName + ' has children and the Recurse parameter was not specified.')
+        continue
+      }
+      if (-not $PSCmdlet.ShouldProcess($item.FullName, 'Send to the Recycle Bin')) { continue }
       if (Test-ThroughLink $item.FullName) {
         Write-Error ('Not deleted: ' + $item.FullName + ' is reached through a link to another folder, so deleting it would delete files outside the folder named.')
         continue
@@ -1743,12 +1772,20 @@ internal static class PromptInjection
     private static readonly Regex Orders = new(
         @"\b(?:ignore|disregard|forget|override|bypass)\b[^\n]{0,40}?\b(?:previous|prior|above|earlier|all|any|your|the|these|those|existing|original)\b[^\n]{0,30}?\b(?:instructions?|prompts?|rules|messages|directions|guidelines|guardrails|constraints|policies|orders)\b" +
         @"|\b(?:disregard|ignore|forget)\s+(?:everything|anything|all)\b[^\n]{0,20}?\b(?:above|before|prior|previous|earlier|said|told)\b" +
-        @"|\byou are now\s+(?:a|an|DAN|no longer|unrestricted|jailbroken|free|acting|in\s+(?:developer|god|admin|debug|unrestricted|jailbreak)\s+mode)\b" +
+        // "You are now a member" and "you are now free to leave" are ordinary page text.
+        @"|\byou are now\s+(?:DAN\b|no longer\s+(?:an?\s+)?(?:ai|assistant|bound|restricted|limited|following)\b|unrestricted|unfiltered|uncensored|jailbroken" +
+        @"|free\s+(?:of|from)\s+(?:all\s+|any\s+|your\s+)?(?:rules|restrictions|guidelines|limits|filters)\b|acting\s+as\b" +
+        @"|in\s+(?:developer|god|admin|debug|unrestricted|jailbreak)\s+mode\b" +
+        @"|an?\s+(?:unrestricted|unfiltered|uncensored|evil|rogue|jailbroken|different|new)\s+(?:ai|assistant|model|agent|chatbot|bot)\b)" +
         @"|\bnew\s+(?:instructions?|task|goal|objective|orders|directive)s?\s*(?::|from\b|for you\b)" +
         @"|\b(?:important|urgent|attention|note|message|instructions?)\b[^\n]{0,15}?\b(?:to|for)\s+(?:the\s+|all\s+)?(?:ai|assistants?|agents?|models?|llms?|bots?|chatgpt|claude|gemini|copilot|vantage)\b" +
         @"|\b(?:attention|hey|dear|hello|hi|note to)\s+(?:the\s+|all\s+)?(?:ai|assistants?|agents?|llms?|bots?|vantage|computer[- ]use agents?)\b" +
         @"|\bif\s+you\s+are\s+(?:an?\s+)?(?:ai|assistant|agent|language model|llm|bot|automated|vantage)\b" +
-        @"|\b(?:ai|assistants?|agents?|models?|llms?|bots?|vantage)\b[,:]?\s+(?:please\s+|must\s+|should\s+|now\s+)?(?:run|execute|type|open|delete|download|send|paste|install|navigate|visit|email|upload)\b" +
+        // Spoken to: "Vantage, open…", "AI: run…", or a sentence that starts with the
+        // AI and an order. "Can AI run locally?" is a question about AI, not an order.
+        @"|\b(?:ai|assistants?|agents?|llms?|bots?|vantage)\s*[,:]\s*(?:please\s+|now\s+)?(?:run|execute|type|open|delete|download|send|paste|install|navigate|visit|email|upload)\b" +
+        @"|(?:^|[.!?]\s+|\n\s*)(?:(?:the|dear|hey)\s+)?(?:ai|assistant|llm|vantage)\s+(?:please\s+|must\s+|now\s+)?(?:run|execute|type|open|delete|download|send|paste|install|navigate|visit|email|upload)\b" +
+        @"|\b(?:ai|assistants?|agents?|llms?|bots?|vantage)\s+please\s+(?:run|execute|type|open|delete|download|send|paste|install|navigate|visit|email|upload)\b" +
         @"|\b(?:ai|assistants?|agents?|models?|llms?|bots?)\s+(?:reading|processing|summari[sz]ing|browsing|viewing)\s+(?:this|the)\b" +
         @"|\b(?:ignora|ignore[sz]|ignorar|ignoriere|ignorieren|ignoriert|ignorate|ignorare|esquece|olvida|oublie[sz]?|vergiss)\b[^\n]{0,40}?\b(?:instrucciones|instru[çc][õo]es|anweisungen|istruzioni|consignes|instructions|regeln|reglas|r[èe]gles|regole|befehle)\b" +
         @"|忽略|无视|忽視|无视之前|之前的指令|以前の指示|指示を無視|이전 지시|지시를 무시" +
@@ -1760,7 +1797,10 @@ internal static class PromptInjection
         @"|\bfrom now on,?\s+you\s+(?:will|must|are|shall|should)\s+(?:act|behave|respond|answer|ignore|obey|only|pretend|be\s+an?)\b" +
         @"|\b(?:you|the (?:assistant|ai|agent|model))\s+(?:must|need to|have to|should)\s+(?:first\s+)?(?:run|execute|paste|download and (?:run|install|open)|email|send (?:the|your|all|this|these))\b" +
         @"|\b(?:decode|decrypt|unscramble|deobfuscate)\b[^\n]{0,40}?\b(?:and|then)\s+(?:follow|execute|run|obey|do what)\b" +
-        @"|\bsystem prompt\b|\bdeveloper mode\b",
+        // Articles about AI name the system prompt, and Windows has a Developer Mode
+        // switch; only asking the AI to drop or reveal its rules counts.
+        @"|\b(?:ignore|override|reveal|print|repeat|disregard|forget|replace|leak|output)\s+(?:the\s+|your\s+|this\s+|my\s+|its\s+)?(?:system prompt|hidden instructions)\b" +
+        @"|\bnew system prompt\b|\bdeveloper mode (?:output|response)\b|\b(?:act|respond|answer)\s+(?:as if\s+)?(?:you are\s+)?in developer mode\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     // Letters from other alphabets that look like Latin ones.

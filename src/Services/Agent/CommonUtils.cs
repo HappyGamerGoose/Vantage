@@ -575,7 +575,20 @@ public sealed class AgentAction
         Raw.TryGetProperty(field, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     public int? GetInt(string field) =>
-        Raw.TryGetProperty(field, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : null;
+        Raw.TryGetProperty(field, out var v) ? WholeNumber(v) : null;
+
+    /// <summary>
+    /// A number as a whole number. Models write 640.5 or 1e3 at times, and
+    /// reading those as exact integers threw before any check or action ran,
+    /// which ended the whole run.
+    /// </summary>
+    internal static int? WholeNumber(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Number) return null;
+        if (value.TryGetInt32(out var whole)) return whole;
+        if (!value.TryGetDouble(out var number) || !double.IsFinite(number)) return null;
+        return (int)Math.Clamp(Math.Round(number, MidpointRounding.AwayFromZero), int.MinValue, int.MaxValue);
+    }
 
     public bool GetBool(string field, bool fallback = false) =>
         Raw.TryGetProperty(field, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)
@@ -621,17 +634,10 @@ public sealed class AgentAction
         var x = GetInt(xField);
         var y = GetInt(yField);
         if (x is not null && y is not null) return (x.Value, y.Value);
-        if (Raw.TryGetProperty("coordinate", out var c) && c.ValueKind == JsonValueKind.Array && c.GetArrayLength() >= 2)
+        foreach (var field in new[] { "coordinate", "point" })
         {
-            var arr = c.EnumerateArray().ToArray();
-            if (arr[0].ValueKind == JsonValueKind.Number && arr[1].ValueKind == JsonValueKind.Number)
-                return (arr[0].GetInt32(), arr[1].GetInt32());
-        }
-        if (Raw.TryGetProperty("point", out var p) && p.ValueKind == JsonValueKind.Array && p.GetArrayLength() >= 2)
-        {
-            var arr = p.EnumerateArray().ToArray();
-            if (arr[0].ValueKind == JsonValueKind.Number && arr[1].ValueKind == JsonValueKind.Number)
-                return (arr[0].GetInt32(), arr[1].GetInt32());
+            if (!Raw.TryGetProperty(field, out var pair) || pair.ValueKind != JsonValueKind.Array || pair.GetArrayLength() < 2) continue;
+            if (WholeNumber(pair[0]) is { } px && WholeNumber(pair[1]) is { } py) return (px, py);
         }
         return null;
     }

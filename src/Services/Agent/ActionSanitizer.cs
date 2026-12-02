@@ -163,8 +163,9 @@ public static class ActionSanitizer
     {
         value = 0;
         if (!obj.TryGetProperty(property, out var p)) return false;
-        if (p.ValueKind == JsonValueKind.Number) return p.TryGetInt32(out value);
-        return false;
+        if (AgentAction.WholeNumber(p) is not { } number) return false;
+        value = number;
+        return true;
     }
 
     private static AgentAction MakeScreenshotAction()

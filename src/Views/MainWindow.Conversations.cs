@@ -38,24 +38,18 @@ public sealed partial class MainWindow
 
     private static bool RemoveSeededMessages(Conversation conversation)
     {
-        // Drop any seeded "Welcome to Vantage" messages from older versions
-        // so the chat starts clean on first launch.
-        if (conversation.Messages.Count == 0) return false;
+        // Drop the seeded "Welcome to Vantage" greeting from older versions so
+        // the chat starts clean on first launch. Only that greeting goes: it
+        // opened a chat as Vantage's reply, which no real chat does, and
+        // matching the words anywhere deleted any later message, the user's
+        // own included, that mentioned them.
+        if (conversation.Messages.FirstOrDefault() is not { } first
+            || !first.Role.Equals("assistant", StringComparison.OrdinalIgnoreCase)
+            || first.AgentRunSnapshot is not null
+            || first.Text?.Contains("Welcome to Vantage", StringComparison.OrdinalIgnoreCase) != true)
+            return false;
 
-        var seededIndex = -1;
-        for (var i = 0; i < conversation.Messages.Count; i++)
-        {
-            var m = conversation.Messages[i];
-            if (!string.IsNullOrEmpty(m.Text) &&
-                m.Text.Contains("Welcome to Vantage", StringComparison.OrdinalIgnoreCase))
-            {
-                seededIndex = i;
-                break;
-            }
-        }
-        if (seededIndex < 0) return false;
-
-        conversation.Messages.RemoveAt(seededIndex);
+        conversation.Messages.RemoveAt(0);
         return true;
     }
 

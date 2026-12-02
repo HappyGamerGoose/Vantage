@@ -78,9 +78,14 @@ internal static class UiControlGrounding
     {
         if (windowHandle == IntPtr.Zero) return Array.Empty<UiControl>();
         using var cts = new CancellationTokenSource(budget);
+        var read = Task.Run(() => Snapshot(windowHandle, cts.Token), cts.Token);
+        // A read given up on can still fail later, and its error was reported
+        // as an unobserved task exception.
+        _ = read.ContinueWith(task => _ = task.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         try
         {
-            return await Task.Run(() => Snapshot(windowHandle, cts.Token), cts.Token)
+            return await read
                 .WaitAsync(budget + TimeSpan.FromMilliseconds(150))
                 .ConfigureAwait(false);
         }

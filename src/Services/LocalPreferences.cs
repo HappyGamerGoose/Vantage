@@ -9,7 +9,8 @@ public static class LocalPreferences
     private static readonly string FolderPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Vantage");
-    private static readonly string FilePath = Path.Combine(FolderPath, "settings.json");
+    public const string FileName = "settings.json";
+    private static readonly string FilePath = Path.Combine(FolderPath, FileName);
     private static Dictionary<string, JsonElement>? _values;
 
     public static bool GetBool(string key, bool defaultValue)
@@ -108,8 +109,10 @@ public static class LocalPreferences
         {
             Directory.CreateDirectory(FolderPath);
             var temporaryPath = FilePath + ".tmp";
-            File.WriteAllText(temporaryPath, JsonSerializer.Serialize(values, JsonDefaults.Persist));
+            var json = JsonSerializer.Serialize(values, JsonDefaults.Persist);
+            File.WriteAllText(temporaryPath, json);
             File.Move(temporaryPath, FilePath, true);
+            RunSnapshot.Saved(FileName, json);
         }
         catch
         {

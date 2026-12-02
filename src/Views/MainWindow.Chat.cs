@@ -181,6 +181,9 @@ public sealed partial class MainWindow
 
         try
         {
+            // If a command ends Vantage before the run does, the next start puts
+            // the settings and providers back from this copy.
+            RunSnapshot.Begin();
             var monitor = WindowsAutomationService.GetPrimaryMonitor();
             var agentS3 = new AgentS3(
                 activeProvider,
@@ -240,6 +243,9 @@ public sealed partial class MainWindow
             responseCts.Dispose();
             RefreshSearchAndConversations();
             await PersistAsync();
+            // The run's end puts the files back and drops the copy; this covers
+            // a run that failed before it could report its end.
+            RunSnapshot.End();
             RestoreComposerFocus();
         }
     }

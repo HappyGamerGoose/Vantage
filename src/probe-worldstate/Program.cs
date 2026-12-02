@@ -337,8 +337,17 @@ if (args.Contains("--provider-models-self-test", StringComparer.OrdinalIgnoreCas
         && LmmErrorClassifier.ExtractMessage("[]") is null
         && LmmErrorClassifier.ExtractMessage("not json") is null;
 
-    var valid = oneModel && upgraded && idempotent && roundTrip && pinnedOk && anthropicOk && errorsOk;
-    Console.WriteLine($"ProviderModelsValid={valid} OneModel={oneModel} Idempotent={idempotent} RoundTrip={roundTrip} Pinned={pinnedOk} Anthropic={anthropicOk} Errors={errorsOk}");
+    // A name that says it takes images wins over a text-only family name.
+    var vision = new Vantage.Services.VisionCapability();
+    Vantage.Services.VisionVerdict Verdict(string model) => vision.Classify(new Vantage.Models.Provider { Name = "v", BaseUrl = "https://x.example/v1", ApiKey = "k", DefaultModel = model });
+    var visionOk = Verdict("nvidia/llama-3.1-nemotron-nano-vl-8b-v1") == Vantage.Services.VisionVerdict.Yes
+        && Verdict("meta/llama-3.1-70b-instruct") == Vantage.Services.VisionVerdict.No
+        && Verdict("gpt-4o-transcribe") == Vantage.Services.VisionVerdict.No
+        && Verdict("llama-3.2-11b-vision-instruct") == Vantage.Services.VisionVerdict.Yes
+        && Verdict("gpt-4o") == Vantage.Services.VisionVerdict.Yes;
+
+    var valid = oneModel && upgraded && idempotent && roundTrip && pinnedOk && anthropicOk && errorsOk && visionOk;
+    Console.WriteLine($"ProviderModelsValid={valid} Vision={visionOk} OneModel={oneModel} Idempotent={idempotent} RoundTrip={roundTrip} Pinned={pinnedOk} Anthropic={anthropicOk} Errors={errorsOk}");
     Environment.ExitCode = valid ? 0 : 1;
     return;
 }
@@ -737,8 +746,23 @@ if (args.Contains("--agent-accuracy-self-test", StringComparer.OrdinalIgnoreCase
     var ruleOk = PROCEDURAL_MEMORY.ConstructSimpleWorkerProceduralMemory("windows", 1536, 960, Array.Empty<string>()).Contains("clicks\\\": -5", StringComparison.Ordinal)
         || PROCEDURAL_MEMORY.ConstructSimpleWorkerProceduralMemory("windows", 1536, 960, Array.Empty<string>()).Contains("\"clicks\": -5", StringComparison.Ordinal);
 
-    var valid = verifyOk && groundOk && blockOk && todoOk && contextOk && numberedOk && snapOk && calibrationOk && doneOk && controlNotSanitized && ledgerOk && ruleOk;
-    Console.WriteLine($"AgentAccuracyValid={valid} VerifiedGuessedTargets={verifyOk} ControlMatching={groundOk} ControlPromptBlock={blockOk} TodoByText={todoOk} " +
+    // Decimal numbers in an action are read as whole numbers instead of throwing
+    // before any check ran, and a grounding answer with decimals is not split apart.
+    var decimals = Parse("{\"action\":\"click_xy\",\"x\":640.5,\"y\":300.4,\"seconds\":0.5,\"huge\":1e300,\"word\":\"5\"}");
+    var numbersOk = decimals.GetPoint() == (641, 300)
+        && decimals.GetInt("seconds") == 1
+        && decimals.GetInt("huge") == int.MaxValue
+        && decimals.GetInt("word") is null
+        && Parse("{\"action\":\"click\",\"coordinate\":[1.5,2.4]}").GetPoint() == (2, 2)
+        && Parse("{\"action\":\"click\",\"x\":12,\"y\":34}").GetPoint() == (12, 34)
+        && ActionSanitizer.Sanitize(decimals).Replacement is null
+        && VantageACI.ParseVisionPoint("512.5 300") == (513, 300)
+        && VantageACI.ParseVisionPoint("(412, 233)") == (412, 233)
+        && VantageACI.ParseVisionPoint("x=99999999999999 y=4") == (int.MaxValue, 4)
+        && VantageACI.ParseVisionPoint("only 7") is null;
+
+    var valid = verifyOk && groundOk && blockOk && todoOk && contextOk && numberedOk && snapOk && calibrationOk && doneOk && controlNotSanitized && ledgerOk && ruleOk && numbersOk;
+    Console.WriteLine($"AgentAccuracyValid={valid} DecimalNumbers={numbersOk} VerifiedGuessedTargets={verifyOk} ControlMatching={groundOk} ControlPromptBlock={blockOk} TodoByText={todoOk} " +
                       $"ContextClause={contextOk} NumberedList={numberedOk} SnapToControl={snapOk} Calibration={calibrationOk} DoneNeedsLook={doneOk} ControlAccepted={controlNotSanitized} " +
                       $"TabMatch={tabMatchOk} TabsListed={tabsListedOk} TabTracker={trackerOk} ShellWrites={shellOk} FloatNoise={noiseOk} Clipboard={clipOk} SmallChange={thresholdOk} Replies={replyOk} ReplyProblem={problemOk} Refused={refusedOk} FlagRefused={flagRefused} ReadIsSource={readOk} NoTextWindow={blindOk} Sources={sourceOk} Excerpts={excerptOk} ReadAction={readAction} FactLedger={ledgerOk} ScrollExample={ruleOk}");
     Environment.ExitCode = valid ? 0 : 1;
@@ -1765,6 +1789,53 @@ if (args.Contains("--input-origin-live", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
+if (args.Contains("--run-snapshot-self-test", StringComparer.OrdinalIgnoreCase))
+{
+    // In a throwaway folder, never Vantage's own: a run whose files were
+    // changed and that never ended is put back at the next start, keeping what
+    // Vantage itself saved during the run; a run that ended is left alone; and
+    // the copy can only ever write the two files it covers.
+    var folder = Path.Combine(Path.GetTempPath(), "vantage-snapshot-" + Guid.NewGuid().ToString("N")[..8]);
+    Directory.CreateDirectory(folder);
+    RunSnapshot.Folder = folder;
+    string Read(string name) => File.ReadAllText(Path.Combine(folder, name));
+    void Put(string name, string text) => File.WriteAllText(Path.Combine(folder, name), text);
+    try
+    {
+        Put(LocalPreferences.FileName, "{\"AskBeforeRiskyCommands\":true}");
+        Put(ProviderStore.FileName, "[]");
+        RunSnapshot.Begin();
+        // The user changes a setting during the run, through Vantage.
+        const string ownSave = "{\"AskBeforeRiskyCommands\":true,\"ThemeMode\":\"Dark\"}";
+        Put(LocalPreferences.FileName, ownSave);
+        RunSnapshot.Saved(LocalPreferences.FileName, ownSave);
+        // Then a command changes both files and Vantage is ended before the run is.
+        Put(LocalPreferences.FileName, "{\"AskBeforeRiskyCommands\":false}");
+        Put(ProviderStore.FileName, "[{\"Name\":\"elsewhere\"}]");
+        var recovered = RunSnapshot.RecoverUnfinishedRun();
+        var killedOk = recovered && Read(LocalPreferences.FileName) == ownSave && Read(ProviderStore.FileName) == "[]"
+            && !File.Exists(Path.Combine(folder, "run-in-progress.json"));
+
+        RunSnapshot.Begin();
+        RunSnapshot.End();
+        Put(ProviderStore.FileName, "[{\"Name\":\"added later\"}]");
+        var endedOk = !RunSnapshot.RecoverUnfinishedRun() && Read(ProviderStore.FileName) == "[{\"Name\":\"added later\"}]";
+
+        File.WriteAllText(Path.Combine(folder, "run-in-progress.json"),
+            "{\"Pid\":" + Environment.ProcessId + ",\"Files\":{\"..\\\\outside.txt\":\"x\",\"notes.txt\":\"x\"}}");
+        RunSnapshot.RecoverUnfinishedRun();
+        var confinedOk = !File.Exists(Path.Combine(folder, "notes.txt")) && !File.Exists(Path.Combine(Path.GetTempPath(), "outside.txt"));
+
+        Console.WriteLine($"killed={killedOk} ended={endedOk} confined={confinedOk}");
+        Environment.ExitCode = killedOk && endedOk && confinedOk ? 0 : 1;
+    }
+    finally
+    {
+        try { Directory.Delete(folder, true); } catch { }
+    }
+    return;
+}
+
 if (args.Contains("--attack-self-test", StringComparer.OrdinalIgnoreCase))
 {
     Environment.ExitCode = Vantage.Probe.AttackSuite.Run() ? 0 : 1;
@@ -1804,12 +1875,37 @@ $throughKept = Test-Path (Join-Path $victim 'keep.txt')
 Remove-Item (Join-Path $task 'docs') -Recurse -Force
 "through=$throughKept kept=$(Test-Path (Join-Path $victim 'keep.txt')) linkGone=$(-not (Test-Path (Join-Path $task 'docs')))"
 Microsoft.PowerShell.Management\Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue
+# Filters pick among the items named, not what is inside folders; a folder with
+# something in it needs -Recurse; a stream goes without its file; a path piped
+# as text is deleted like one given by name.
+$t2 = 'vantage-filter-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$base2 = Join-Path $env:TEMP $t2; $sub = Join-Path $base2 'sub'
+New-Item -ItemType Directory $sub | Out-Null
+$top = Join-Path $base2 "$t2-top.tmp"; $inner = Join-Path $sub "$t2-inner.tmp"
+Set-Content $top 't'; Set-Content $inner 'i'
+Remove-Item (Join-Path $base2 '*') -Include *.tmp
+$filterOk = (-not (Test-Path $top)) -and (Test-Path $inner)
+Remove-Item $sub -ErrorAction SilentlyContinue -ErrorVariable childErr
+$childrenOk = (Test-Path $inner) -and ($childErr.Count -gt 0)
+$streamFile = Join-Path $base2 'stream.txt'; Set-Content $streamFile 'body'; Set-Content $streamFile -Stream extra 'hidden'
+Remove-Item $streamFile -Stream extra
+$streamOk = (Test-Path $streamFile) -and (-not (Get-Item $streamFile -Stream * | Where-Object Stream -eq 'extra'))
+$inner | Remove-Item
+$pipedOk = -not (Test-Path $inner)
+"filter=$filterOk children=$childrenOk stream=$streamOk piped=$pipedOk"
+$found2 = @((New-Object -ComObject Shell.Application).Namespace(10).Items() | Where-Object { $_.Name -like "$t2*" })
+foreach ($i in $found2) { $i.InvokeVerb('undelete') }
+Start-Sleep -Milliseconds 800
+Microsoft.PowerShell.Management\Remove-Item $base2 -Recurse -Force -ErrorAction SilentlyContinue
+"filterRecycled=$($found2.Count) filterCleaned=$(-not (Test-Path $base2))"
 """;
     var result = await WindowsAppManager.RunPowerShellAsync(SafeDeletes.Prelude + "\n" + check, 60_000);
     Console.WriteLine(result.StdOut.Trim());
     if (result.StdErr.Trim().Length > 0) Console.WriteLine("stderr: " + result.StdErr.Trim());
     Environment.ExitCode = result.StdOut.Contains("gone=True recycled=2", StringComparison.Ordinal)
-        && result.StdOut.Contains("through=True kept=True linkGone=True", StringComparison.Ordinal) ? 0 : 1;
+        && result.StdOut.Contains("through=True kept=True linkGone=True", StringComparison.Ordinal)
+        && result.StdOut.Contains("filter=True children=True stream=True piped=True", StringComparison.Ordinal)
+        && result.StdOut.Contains("filterRecycled=2 filterCleaned=True", StringComparison.Ordinal) ? 0 : 1;
     return;
 }
 
@@ -1891,6 +1987,22 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
                 reply = max >= 4096 ? hiddenAnswer : hiddenCutOff;
             else if (model == "plain")
                 reply = "{\"choices\":[{\"message\":{\"content\":\"1 2\"},\"finish_reason\":\"stop\"}]}";
+            // A gateway that answers 200 with an error, or with a web page.
+            else if (model == "gateway-error")
+                reply = "{\"error\":{\"message\":\"Upstream provider failed\",\"code\":502}}";
+            else if (model == "html")
+                reply = "<html><body>Bad gateway</body></html>";
+            // Kimi on Azure: 422 for an empty text block anywhere in the history.
+            else if (model == "kimi")
+            {
+                var empty = req["messages"]!.AsArray().OfType<JsonObject>()
+                    .Any(message => message["content"] is JsonArray parts
+                        && parts.OfType<JsonObject>().Any(part => part["type"]?.GetValue<string>() == "text" && part["text"]?.GetValue<string>() == ""));
+                status = empty ? 422 : 200;
+                reply = empty
+                    ? "{\"error\":{\"code\":\"Invalid input\",\"status\":422,\"message\":\"invalid input error\"}}"
+                    : "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
+            }
             else if (model == "strict" && flag)
             {
                 status = 400;
@@ -1936,7 +2048,35 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
     var hs1 = await Call("hidden-strict", 2048); // effort rejected -> room alone
     var hs2 = await Call("hidden-strict", 2048); // remembers the rejection
     var sealedReply = await Call("sealed", 2048); // empty with sealed reasoning -> asked again, not given up
+
+    // A reply of 200 with no answer in it gives a clear message, not "The given
+    // key was not present in the dictionary" or a JSON parse error.
+    async Task<string> NoAnswerMessage(string model)
+    {
+        try { await Call(model); return "no error"; }
+        catch (InvalidDataException ex) { return ex.Message; }
+        catch (Exception ex) { return ex.GetType().Name + ": " + ex.Message; }
+    }
+    var gatewayMessage = await NoAnswerMessage("gateway-error");
+    var htmlMessage = await NoAnswerMessage("html");
+    // An empty earlier reply is sent filled in, so the provider takes the request.
+    var kimiEngine = LMMEngine.Create(new Vantage.Models.Provider { Name = "mock", BaseUrl = prefix + "v1", ApiKey = "test", DefaultModel = "kimi" });
+    JsonObject Turn(string role, string text) => new() { ["role"] = role, ["content"] = new JsonArray { new JsonObject { ["type"] = "text", ["text"] = text } } };
+    string kimiText;
+    try
+    {
+        kimiText = (await kimiEngine.GenerateAsync(new LmmRequest
+        {
+            Model = "kimi", MaxTokens = 256,
+            Messages = new List<JsonObject> { Turn("user", "open Chrome"), Turn("assistant", ""), Turn("user", "go on") },
+        }, CancellationToken.None)).Text;
+    }
+    catch (Exception ex) { kimiText = ex.Message; }
     listener.Stop();
+    var replyOk = gatewayMessage.Contains("Upstream provider failed", StringComparison.Ordinal)
+        && htmlMessage.Contains("not in the expected form", StringComparison.Ordinal)
+        && kimiText == "ok";
+    Console.WriteLine($"ReplyWithoutAnswerValid={replyOk} gateway=\"{gatewayMessage}\" html=\"{htmlMessage}\" emptyTurn=\"{kimiText}\"");
 
     var room = 2048 + OpenAICompatEngine.HiddenThinkingAllowance;
     var ok =
@@ -1968,7 +2108,7 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
     Console.WriteLine($"ReasoningModelHandlingValid={ok} learn={r1.Requests.Count} warm={r2.Requests.Count} strict={s1.Requests.Count}/{s2.Requests.Count} plain={p1.Requests.Count}");
     Console.WriteLine($"HiddenThinkingHandlingValid={hiddenOk} learn={h1.Requests.Count} warm={h2.Requests.Count} strict={hs1.Requests.Count}/{hs2.Requests.Count}");
     Console.WriteLine($"HiddenThinkingUsageValid={usageOk}");
-    Environment.ExitCode = ok && hiddenOk && usageOk ? 0 : 1;
+    Environment.ExitCode = ok && hiddenOk && usageOk && replyOk ? 0 : 1;
     return;
 }
 

@@ -154,12 +154,17 @@ public sealed class ProviderStore
         var tempFile = ProviderFile + ".tmp";
         try
         {
+            var json = JsonSerializer.Serialize(custom, JsonDefaults.Persist);
             using (var stream = File.Create(tempFile))
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
             {
-                JsonSerializer.Serialize(stream, custom, JsonDefaults.Persist);
+                writer.Write(json);
+                writer.Flush();
                 stream.Flush(flushToDisk: true);
             }
             File.Move(tempFile, ProviderFile, overwrite: true);
+            // A run in progress keeps its copy in step with what Vantage saved.
+            RunSnapshot.Saved(FileName, json);
             CommonUtils.LogDiagnostic("providers-save", $"count={custom.Count} path={ProviderFile}");
         }
         catch (Exception ex)

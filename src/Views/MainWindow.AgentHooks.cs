@@ -142,6 +142,7 @@ public sealed partial class MainWindow
                 }
                 try { _self._providerStore.Save(_self._providers); }
                 catch (Exception ex) { CommonUtils.LogDiagnostic("providers-restore-failed", ex.Message); }
+                RunSnapshot.End();
 
                 // Final terminator — close out any in-flight phase then
                 // mark the run as done. Detect success/fail from the
@@ -217,12 +218,31 @@ public sealed partial class MainWindow
                 var previous = NativeInterop.GetForegroundWindow();
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(ApprovalTimeout);
+                // Only one dialog can be open at a time. With one of the user's
+                // open, such as Rename chat, showing this one threw, and the step
+                // was refused unseen and counted toward the declines that stop the
+                // run. It waits for that dialog to close, within the time limit,
+                // before input is watched, so what is typed there never counts.
+                try
+                {
+                    BringVantageToFront(_self);
+                    while (_self.RootGrid.XamlRoot is { } root
+                        && Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Any(popup => popup.Child is ContentDialog))
+                        await Task.Delay(250, timeout.Token);
+                }
+                catch (Exception ex)
+                {
+                    CommonUtils.LogDiagnostic("approval-dialog-failed", ex.Message);
+                    answer.TrySetResult(false);
+                    _self.MinimizeForAgentCapture();
+                    if (previous != IntPtr.Zero) NativeInterop.SetForegroundWindow(previous);
+                    return;
+                }
                 ContentDialog? dialog = null;
                 using var origin = new InputOriginGuard();
                 if (!origin.Watching) CommonUtils.LogDiagnostic("approval-input-watch-unavailable", string.Empty);
                 try
                 {
-                    BringVantageToFront(_self);
                     dialog = BuildApprovalDialog(request, origin);
                     using var hide = timeout.Token.Register(() => _self.DispatcherQueue.TryEnqueue(() => dialog.Hide()));
                     var result = await dialog.ShowAsync();

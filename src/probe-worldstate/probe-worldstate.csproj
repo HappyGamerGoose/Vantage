@@ -18,6 +18,7 @@
       <Private>true</Private>
     </Reference>
     <PackageReference Include="System.Drawing.Common" Version="9.0.0" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="9.0.0" />
   </ItemGroup>
   <ItemGroup>
     <!-- Pull the same source files the Vantage app uses so the probe
@@ -53,5 +54,9 @@
     <Compile Include="..\Common\NativeInterop.cs" Link="NativeInterop.cs" />
     <Compile Include="..\Services\InputOriginGuard.cs" Link="InputOriginGuard.cs" />
     <Compile Include="..\Services\SelfInputGuard.cs" Link="SelfInputGuard.cs" />
+    <Compile Include="..\Services\RunSnapshot.cs" Link="RunSnapshot.cs" />
+    <Compile Include="..\Services\LocalPreferences.cs" Link="LocalPreferences.cs" />
+    <Compile Include="..\Services\ProviderStore.cs" Link="ProviderStore.cs" />
+    <Compile Include="..\Services\VisionCapability.cs" Link="VisionCapability.cs" />
   </ItemGroup>
 </Project>
