@@ -48,17 +48,25 @@ internal static class SelfInputGuard
     /// <summary>Throws when a click at this point, in physical screen pixels, would land in Vantage's own window.</summary>
     public static void CheckPoint(int physicalX, int physicalY)
     {
+        if (PidOf(WindowAt(physicalX, physicalY)) == OwnPid)
+            throw new InvalidOperationException(Refusal);
+    }
+
+    /// <summary>
+    /// The window a click at this point, in physical screen pixels, would reach.
+    /// The status bar is Vantage's, but the model cannot see it and never meant
+    /// to click it: it steps aside, and the click goes to what is under it.
+    /// </summary>
+    public static IntPtr WindowAt(int physicalX, int physicalY)
+    {
         var point = new NativeInterop.POINT { X = physicalX, Y = physicalY };
         var window = NativeInterop.WindowFromPoint(point);
-        // The status bar is Vantage's, but the model cannot see it and never
-        // meant to click it: it steps aside, and the click goes to what is under it.
         if (AgentOverlay.IsOverlay(window))
         {
             AgentOverlay.KeepClearOf(physicalX, physicalY);
             window = NativeInterop.WindowFromPoint(point);
         }
-        if (PidOf(window) == OwnPid)
-            throw new InvalidOperationException(Refusal);
+        return window;
     }
 
     /// <summary>Throws when a click where the pointer is now would land in Vantage's own window.</summary>

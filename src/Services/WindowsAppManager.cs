@@ -598,8 +598,8 @@ public static class WindowsAppManager
                 var x = originX + (int)((long)move.data.Mouse.dx * width / 65535);
                 var y = originY + (int)((long)move.data.Mouse.dy * height / 65535);
                 AgentOverlay.KeepClearOf(x, y);
-                AgentOverlay.MarkPoint(x, y);
                 SelfInputGuard.CheckPoint(x, y);
+                AgentOverlay.MarkPoint(x, y);
             }
             else SelfInputGuard.CheckCursor();
         }
@@ -867,34 +867,6 @@ public static class WindowsAppManager
         };
         uint sent = SendInput(2, inputs, Marshal.SizeOf<INPUT>());
         return sent == 2;
-    }
-
-    /// <summary>
-    /// Drag from (fromX, fromY) to (toX, toY) with the given button held.
-    /// Uses SetCursorPos to walk the cursor (so we don't need a multi-step
-    /// SendInput move), then a pair of down/up events.
-    /// </summary>
-    public static bool Drag(int fromX, int fromY, int toX, int toY, ClickButton button = ClickButton.Left)
-    {
-        SetCursorPos(fromX, fromY);
-        Thread.Sleep(5);
-        uint downFlag, upFlag;
-        switch (button)
-        {
-            case ClickButton.Right: downFlag = MOUSEEVENTF_RIGHTDOWN; upFlag = MOUSEEVENTF_RIGHTUP; break;
-            case ClickButton.Middle: downFlag = MOUSEEVENTF_MIDDLEDOWN; upFlag = MOUSEEVENTF_MIDDLEUP; break;
-            default: downFlag = MOUSEEVENTF_LEFTDOWN; upFlag = MOUSEEVENTF_LEFTUP; break;
-        }
-        var inputs = new[]
-        {
-            MakeMouse(0, 0, downFlag),
-            MakeMouse(0, 0, upFlag),
-        };
-        var sentDown = SendInput(1, new[] { MakeMouse(0, 0, downFlag) }, Marshal.SizeOf<INPUT>());
-        SetCursorPos(toX, toY);
-        Thread.Sleep(10);
-        var sentUp = SendInput(1, new[] { MakeMouse(0, 0, upFlag) }, Marshal.SizeOf<INPUT>());
-        return sentDown == 1 && sentUp == 1;
     }
 
     /// <summary>Read the current cursor position in virtual-screen pixels.</summary>

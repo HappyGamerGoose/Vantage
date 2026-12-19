@@ -968,7 +968,10 @@ public sealed class Worker
                     _taskContext.RecordSystemEvent($"The user allowed: {risky.What.ToLowerInvariant()} ({string.Join(", ", risky.Reasons)})");
                     // The user saw this step and allowed it: their clicks in the
                     // dialog are not a change to the screen, and no countdown follows.
+                    // The hand that clicked Allow is still on the mouse, and moving it
+                    // away would stop the step partway, so the run waits for it.
                     approvedThisStep = true;
+                    await WaitForUserAsync(ct);
                     lookedAt = UserInputWatcher.Now;
                 }
                 else
@@ -1158,6 +1161,8 @@ public sealed class Worker
                     "NOT DONE: nothing was done. The user used the mouse or keyboard after this screenshot was taken, so the screen may have changed. " +
                     "Look at the new screenshot and decide again. The user's own input always comes first.";
                 CommonUtils.LogDiagnostic("worker-user-acted-held", $"turn={_turnCount + 1} pressed={pressed}");
+                // It never ran, so sending it again is not a repeat.
+                _repeats.ForgetLast();
                 HoldAction(userActed);
                 return new ActionResult(ActionOutcome.Success, userActed);
             }
@@ -1168,7 +1173,7 @@ public sealed class Worker
         // deletion they did not mean. The task asking for it is not enough: the
         // model can pick the wrong recipient or send half a message.
         if (!actionWasSanitized && !approvedThisStep && _hooks is { CanShowHold: true }
-            && IrreversibleStep.Find(action, controls, _aci.PeekElementName, worldState.ForegroundProcess, worldState.ForegroundTitle, _lastActionTyped) is { } undoable)
+            && IrreversibleStep.Find(action, controls, _aci.PeekElementName, worldState.ForegroundProcess, worldState.ForegroundTitle, _lastActionTyped, WindowLookup.FromId) is { } undoable)
         {
             if (!await CountDownAsync(undoable, ct))
             {
@@ -1177,6 +1182,7 @@ public sealed class Worker
                     $"NOT DONE: nothing was done. Vantage waited before it would {undoable}, and the user used the mouse or keyboard meanwhile. " +
                     "Look at the new screenshot: if it still needs doing and the task asks for it, send the same action again.";
                 CommonUtils.LogDiagnostic("worker-hold-interrupted", $"turn={_turnCount + 1} what=\"{undoable}\"");
+                _repeats.ForgetLast();
                 HoldAction(interrupted);
                 return new ActionResult(ActionOutcome.Success, interrupted);
             }
@@ -1204,7 +1210,13 @@ public sealed class Worker
             UserInputWatcher.EndAction();
         }
         executeSw.Stop();
-        _lastActionTyped = result.Outcome == ActionOutcome.Success && IrreversibleStep.LeavesTyped(action);
+        // Stopped partway because the user took the mouse or keyboard: it is no
+        // repeat, no miss and no progress, and the next screenshot shows the rest.
+        var userTookOver = _aci.UserTookOver;
+        if (userTookOver) _repeats.ForgetLast();
+        // Steps that only look, such as the window check the window tools need
+        // before a key, leave typed text where it was.
+        _lastActionTyped = IrreversibleStep.LeavesTyped(action, _lastActionTyped);
         // Whatever is left typed on a line is read with the next turn's text.
         foreach (var (hwnd, leftOnLine) in CommandRisk.PendingTexts(action, stepContext))
         {
@@ -1254,13 +1266,13 @@ public sealed class Worker
         // otherwise chain a wasted capture + diff + verifier pass).
         bool outcomeFailed = result.Outcome == ActionOutcome.Failed
                           || result.Outcome == ActionOutcome.FailedFatal;
-        bool needVerify = !skipVerification && !outcomeFailed;
+        bool needVerify = !skipVerification && !outcomeFailed && !userTookOver;
 
         // UI reacts asynchronously and animates: poll real pixels until the
         // effect has finished drawing, or until nothing has reacted within the
         // budget. Only a genuine no-op pays the whole budget.
         ScreenFrame? postFrame = null;
-        if (preFrame is not null && !outcomeFailed)
+        if (preFrame is not null && !outcomeFailed && !userTookOver)
         {
             postFrame = await ScreenSampler.SettleAsync(preFrame, settlePlan, CursorPosition, foregroundBefore.Title, ct);
         }
@@ -1279,7 +1291,9 @@ public sealed class Worker
         var verifySw = Stopwatch.StartNew();
         var verdict = !needVerify
             ? new VerificationResult(true, action.Action,
-                fastPath
+                userTookOver
+                    ? "stopped partway for the user's input — the next screenshot shows what happened"
+                    : fastPath
                     ? "fast path — input dispatch succeeded; next turn supplies fresh visual state"
                     : skipVerification
                     ? "non-mutating action — skipped verification"
@@ -1299,7 +1313,7 @@ public sealed class Worker
         // A caret is too small to count as a change on screen, but it is all
         // the click was for. Reported as a miss, it sent the model back to
         // click the box again, so it is told to type instead.
-        if (clickedField is not null && !actionWasSanitized && result.Outcome == ActionOutcome.Success)
+        if (clickedField is not null && !actionWasSanitized && !userTookOver && result.Outcome == ActionOutcome.Success)
         {
             if (!verdict.Met) verdict = new VerificationResult(true, action.Action, "the caret is in the text box");
             result = result with
@@ -1358,7 +1372,7 @@ public sealed class Worker
         }
         else
         {
-            if (!actionWasSanitized)
+            if (!actionWasSanitized && !userTookOver)
             {
                 // Reset on every verified success, including actions that
                 // supplied expected_state. Previously those successes left
@@ -1420,14 +1434,21 @@ public sealed class Worker
         var targetKey = action.GetInt("control") is { } controlNumber
             ? $"{action.Action}|control {_aci.LastGroundDescription}|{controlNumber}"
             : TryDescribeAction(action);
-        _sameTargetCount = targetKey == _lastTargetKey && !foundNewText ? _sameTargetCount + 1 : 1;
-        _lastTargetKey = targetKey;
+        if (!userTookOver)
+        {
+            _sameTargetCount = targetKey == _lastTargetKey && !foundNewText ? _sameTargetCount + 1 : 1;
+            _lastTargetKey = targetKey;
+        }
 
         // Track failures & successes for stuck-detection and history.
         var effectiveFailure = actionWasSanitized
             || ((result.Outcome == ActionOutcome.Success || result.Outcome == ActionOutcome.Done)
                 && !verdict.Met);
-        if (!effectiveFailure
+        if (userTookOver)
+        {
+            // Neither done nor failed: the user took over before it finished.
+        }
+        else if (!effectiveFailure
             && (result.Outcome == ActionOutcome.Success || result.Outcome == ActionOutcome.Done))
         {
             PushRecentSuccess(TryDescribeAction(action));
@@ -1455,7 +1476,11 @@ public sealed class Worker
                         : $"verification did not confirm progress: {verdict.Reason}")
                 : result;
         _taskContext.RecordAction(action.Action, action.Raw, taskResult);
-        if (taskResult.Outcome is ActionOutcome.Success or ActionOutcome.Done)
+        if (userTookOver)
+        {
+            _taskContext.RecordSystemEvent(UserTookOverException.Feedback);
+        }
+        else if (taskResult.Outcome is ActionOutcome.Success or ActionOutcome.Done)
         {
             var desc = action.GetString("description") ?? action.Action;
             if (!LookOnlyActions.Contains(action.Action) && !_aci.IsTabControl(action.GetInt("control")))

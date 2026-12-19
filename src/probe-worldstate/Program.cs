@@ -1877,7 +1877,49 @@ if (args.Contains("--run-guard-self-test", StringComparer.OrdinalIgnoreCase))
             && !ActionSummary.SendsInput(Act("{\"action\":\"read_text\",\"find\":\"x\"}"))
             && ActionSummary.SendsInput(Act("{\"action\":\"batch\",\"steps\":[{\"action\":\"read_text\",\"find\":\"x\"},{\"action\":\"type\",\"text\":\"y\"}]}"))
             && !ActionSummary.SendsInput(Act("{\"action\":\"done\"}"))),
+        // A line break in typed text is pressed as Enter, which sends a chat message.
+        ("line break sends in slack", Sends(Find("{\"action\":\"type\",\"text\":\"on my way\\n\"}", "slack", "general - Slack"))),
+        ("line break typed into a window", Sends(Find("{\"action\":\"type_window_text\",\"window_id\":\"w1\",\"observation_id\":\"o1\",\"text\":\"hi\\r\\nthere\"}", "discord", "Discord"))),
+        ("lone line break after typing", Sends(Find("{\"action\":\"type\",\"text\":\"\\n\"}", "ms-teams", "Chat | Microsoft Teams", typed: true))),
+        ("line breaks in an email body", Find("{\"action\":\"type\",\"text\":\"Hi Sam,\\n\\nThanks\"}", "olk", "Message") is null),
+        ("a value set is not typed", Find("{\"action\":\"set_value\",\"window_id\":\"w1\",\"observation_id\":\"o1\",\"element_index\":2,\"value\":\"a\\nb\"}", "slack", "general - Slack") is null),
+        // The window tools act on the window they name, which need not be in front.
+        ("window key judged by its window", Sends(IrreversibleStep.Find(
+            Act("{\"action\":\"press_window_key\",\"window_id\":\"w9\",\"observation_id\":\"o2\",\"combo\":\"Enter\"}"), mailControls, null,
+            "notepad", "Untitled - Notepad", true, id => id == "w9" ? new WindowTarget("slack", "general - Slack", "Chrome_WidgetWin_1", 42) : null))),
+        ("unknown window falls back to the one in front", IrreversibleStep.Find(
+            Act("{\"action\":\"press_window_key\",\"window_id\":\"w0\",\"observation_id\":\"o2\",\"combo\":\"Enter\"}"), mailControls, null,
+            "notepad", "Untitled - Notepad", true, _ => null) is null),
+        // Steps that only look or scroll leave typed text waiting, as the window
+        // tools need a fresh look between typing and pressing Enter.
+        ("looking keeps typed text", IrreversibleStep.LeavesTyped(Act("{\"action\":\"get_window_state\",\"window_id\":\"w1\"}"), typedBefore: true)
+            && IrreversibleStep.LeavesTyped(Act("{\"action\":\"scroll\",\"direction\":\"down\"}"), typedBefore: true)
+            && IrreversibleStep.LeavesTyped(Act("{\"action\":\"type\",\"text\":\"\"}"), typedBefore: true)
+            && !IrreversibleStep.LeavesTyped(Act("{\"action\":\"get_window_state\",\"window_id\":\"w1\"}"))
+            && !IrreversibleStep.LeavesTyped(Act("{\"action\":\"type\",\"text\":\"sent\\n\"}"))
+            && IrreversibleStep.LeavesTyped(Act("{\"action\":\"type\",\"text\":\"sent\\nand more\"}"))
+            && IrreversibleStep.LeavesTyped(Act("{\"action\":\"key\",\"keys\":[\"shift\",\"enter\"]}"), typedBefore: true)),
+        // A step held for the user's input never ran, so sending it again is no repeat.
+        ("held steps are not repeats", HeldAreNotRepeats()),
     };
+
+    bool HeldAreNotRepeats()
+    {
+        var click = Act("{\"action\":\"click\",\"control\":1}");
+        var held = new RepeatGuard();
+        for (var i = 0; i < 8; i++)
+        {
+            held.Register(click, mailControls);
+            held.ForgetLast();
+        }
+        var counted = new RepeatGuard();
+        var repeats = 0;
+        for (var i = 0; i < 3; i++) repeats = counted.Register(click, mailControls);
+        // Forgetting after a step that was never registered takes nothing else back.
+        counted.Register(Act("{\"action\":\"wait\",\"seconds\":1}"));
+        counted.ForgetLast();
+        return held.Register(click, mailControls) == 1 && repeats == 3 && counted.Register(click, mailControls) == 4;
+    }
 
     // The user's input during an action stops the rest of it; only a click or
     // key counts as a press; and the run waits until the user is done.

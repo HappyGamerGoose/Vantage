@@ -33,13 +33,15 @@ internal static class WindowLookup
     public static WindowTarget? FromTitle(string title) =>
         WindowsAppManager.FindWindowByTitle(title) is { } found ? FromHandle(found.Handle) : null;
 
-    /// <summary>The window under a point given in the model's logical coordinates.</summary>
+    /// <summary>
+    /// The window under a point given in the model's logical coordinates. Vantage's
+    /// status bar is looked through: it steps aside before the click is sent, so a
+    /// click aimed under it was taken for a click on Vantage and refused.
+    /// </summary>
     public static WindowTarget? FromPoint(int x, int y, double logicalToPhysical) =>
-        FromHandle(NativeInterop.WindowFromPoint(new NativeInterop.POINT
-        {
-            X = (int)Math.Round(x * logicalToPhysical),
-            Y = (int)Math.Round(y * logicalToPhysical),
-        }));
+        FromHandle(SelfInputGuard.WindowAt(
+            (int)Math.Round(x * logicalToPhysical),
+            (int)Math.Round(y * logicalToPhysical)));
 
     public static string ProcessName(uint pid)
     {

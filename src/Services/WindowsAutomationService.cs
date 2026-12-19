@@ -850,6 +850,17 @@ public sealed class WindowsAutomationService
                 await Task.Delay(DragStepDelayMs, ct);
             }
         }
+        catch (UserTookOverException)
+        {
+            // The user moved the mouse with the button still held, so whatever is
+            // being dragged follows their pointer, and letting go there would drop
+            // it wherever that is, such as a file into another folder. It goes back
+            // to where the drag began and is let go there, which undoes the drag.
+            var (startX, startY) = LogicalToPhysical(fromLogicalX, fromLogicalY);
+            SetCursorPos(startX, startY);
+            Thread.Sleep(DragStepDelayMs);
+            throw;
+        }
         finally
         {
             SendBatch(MakeMouseInput(upFlag, 0, 0));
@@ -1043,14 +1054,22 @@ public sealed class WindowsAutomationService
                 if ((modifierState & 2) != 0) modifiers.Add(VK_LCONTROL);
                 if ((modifierState & 4) != 0) modifiers.Add(VK_LMENU);
 
-                foreach (var modifier in modifiers) SendBatch(MakeVkKey(modifier, false));
+                // Only the modifiers that went down are released, and all of them
+                // are: input can be refused between two of them, when the user
+                // takes over, and a held Ctrl or Shift would stay held.
+                var pressed = 0;
                 try
                 {
+                    foreach (var modifier in modifiers)
+                    {
+                        SendBatch(MakeVkKey(modifier, false));
+                        pressed++;
+                    }
                     PressAndRelease(vKey);
                 }
                 finally
                 {
-                    for (var i = modifiers.Count - 1; i >= 0; i--)
+                    for (var i = pressed - 1; i >= 0; i--)
                     {
                         SendBatch(MakeVkKey(modifiers[i], true));
                     }

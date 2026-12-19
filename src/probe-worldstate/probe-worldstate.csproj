@@ -62,5 +62,6 @@
     <Compile Include="..\Services\AgentOverlay.cs" Link="AgentOverlay.cs" />
     <Compile Include="..\Services\Agent\IrreversibleStep.cs" Link="IrreversibleStep.cs" />
     <Compile Include="..\Services\Agent\ActionSummary.cs" Link="ActionSummary.cs" />
+    <Compile Include="..\Services\Agent\WindowLookup.cs" Link="WindowLookup.cs" />
   </ItemGroup>
 </Project>

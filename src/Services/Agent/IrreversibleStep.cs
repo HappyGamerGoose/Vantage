@@ -61,6 +61,8 @@ internal static class IrreversibleStep
     /// to", or null. <paramref name="elementName"/> names an element from the
     /// last window observation; <paramref name="typedBefore"/> says whether the
     /// last action left text typed, so an Enter in a chat app would send it.
+    /// <paramref name="windowOf"/> finds the window a window_id names, since the
+    /// window tools can type into a window that is not in front.
     /// </summary>
     public static string? Find(
         AgentAction action,
@@ -68,19 +70,21 @@ internal static class IrreversibleStep
         Func<string?, string?, int?, string?>? elementName,
         string? foregroundProcess,
         string? foregroundTitle,
-        bool typedBefore)
+        bool typedBefore,
+        Func<string, WindowTarget?>? windowOf = null)
     {
-        var process = Path.GetFileNameWithoutExtension(foregroundProcess ?? string.Empty);
-        var browser = BrowserPolicy.IsBrowserProcess(process);
-        var title = foregroundTitle ?? string.Empty;
-        var mail = MailApps.Contains(process) || (browser && MailTitle.IsMatch(title));
-        var chat = ChatApps.Contains(process) || (browser && ChatTitle.IsMatch(title));
-        var files = process.Equals("explorer", StringComparison.OrdinalIgnoreCase);
-
+        var inFront = KindOf(foregroundProcess, foregroundTitle);
         var typed = typedBefore;
         foreach (var step in Steps(action))
         {
             var name = step.Action.Trim().ToLowerInvariant();
+            WindowTarget? scoped = null;
+            if (step.GetString("window_id") is { Length: > 0 } windowId && windowOf is not null)
+            {
+                try { scoped = windowOf(windowId); }
+                catch { scoped = null; }
+            }
+            var (mail, chat, files) = scoped is null ? inFront : KindOf(scoped.Process, scoped.Title);
             switch (name)
             {
                 case "click" or "double_click" or "click_xy" or "click_element" or "click_window_xy":
@@ -96,9 +100,11 @@ internal static class IrreversibleStep
                 case "type" or "type_text" or "type_window_text" or "set_value":
                 {
                     var text = step.GetString("text") ?? step.GetString("value") ?? string.Empty;
-                    if (step.GetBool("enter", false) && chat && text.Length > 0)
+                    var enter = step.GetBool("enter", false);
+                    // A line break in typed text is pressed as Enter, which sends a chat message.
+                    if (chat && name != "set_value" && (enter || HasLineBreak(text)) && (typed || text.Trim().Length > 0))
                         return "send the message";
-                    typed = text.Length > 0 && !step.GetBool("enter", false);
+                    if (text.Length > 0 || enter) typed = LeftTyped(text, enter, name);
                     break;
                 }
                 case "key" or "press_key" or "hotkey" or "press_window_key":
@@ -125,17 +131,26 @@ internal static class IrreversibleStep
         return null;
     }
 
-    /// <summary>True when the action ends with text typed but not entered, as a chat message waits for Enter.</summary>
-    public static bool LeavesTyped(AgentAction action)
+    /// <summary>
+    /// True when text is left typed but not entered after the action, as a chat
+    /// message waits for Enter. <paramref name="typedBefore"/> is the state before
+    /// it: steps that only look or scroll leave it as it was.
+    /// </summary>
+    public static bool LeavesTyped(AgentAction action, bool typedBefore = false)
     {
-        var typed = false;
+        var typed = typedBefore;
         foreach (var step in Steps(action))
         {
-            switch (step.Action.Trim().ToLowerInvariant())
+            var name = step.Action.Trim().ToLowerInvariant();
+            switch (name)
             {
                 case "type" or "type_text" or "type_window_text" or "set_value":
-                    typed = (step.GetString("text") ?? step.GetString("value") ?? string.Empty).Length > 0 && !step.GetBool("enter", false);
+                {
+                    var text = step.GetString("text") ?? step.GetString("value") ?? string.Empty;
+                    var enter = step.GetBool("enter", false);
+                    if (text.Length > 0 || enter) typed = LeftTyped(text, enter, name);
                     break;
+                }
                 case "key" or "press_key" or "hotkey" or "press_window_key":
                 {
                     var (modifiers, leaf) = Keys(step);
@@ -149,6 +164,31 @@ internal static class IrreversibleStep
             }
         }
         return typed;
+    }
+
+    private static (bool Mail, bool Chat, bool Files) KindOf(string? processName, string? windowTitle)
+    {
+        var process = Path.GetFileName((processName ?? string.Empty).Trim());
+        if (process.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) process = process[..^4];
+        var browser = BrowserPolicy.IsBrowserProcess(process);
+        var title = windowTitle ?? string.Empty;
+        return (
+            MailApps.Contains(process) || (browser && MailTitle.IsMatch(title)),
+            ChatApps.Contains(process) || (browser && ChatTitle.IsMatch(title)),
+            process.Equals("explorer", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static readonly char[] LineBreaks = { '\n', '\r' };
+
+    private static bool HasLineBreak(string text) => text.IndexOfAny(LineBreaks) >= 0;
+
+    // Typed text presses Enter at each line break, so only what follows the last one is left waiting.
+    private static bool LeftTyped(string text, bool enter, string name)
+    {
+        if (enter) return false;
+        if (name == "set_value") return text.Length > 0;
+        var lastBreak = text.LastIndexOfAny(LineBreaks);
+        return text.Length - lastBreak - 1 > 0;
     }
 
     private static IEnumerable<AgentAction> Steps(AgentAction action) =>

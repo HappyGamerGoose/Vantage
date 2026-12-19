@@ -230,7 +230,11 @@ internal static class UserInputWatcher
         if (code >= 0)
         {
             var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-            if ((info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) == 0)
+            var injected = (info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
+            // A program moved the pointer: the user's next move is measured from there,
+            // or a nudge after it would look like a long move.
+            if (injected && wParam.ToInt32() == WM_MOUSEMOVE) Anchor(info.pt.X, info.pt.Y);
+            if (!injected)
             {
                 switch (wParam.ToInt32())
                 {

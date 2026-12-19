@@ -159,6 +159,7 @@ public sealed class VantageACI
         // Reset grounding timing at the start of each step. Worker reads
         // LastGroundingMs after ExecuteAsync returns to feed its verbose log.
         _groundingMs = 0;
+        UserTookOver = false;
 
         try
         {
@@ -169,9 +170,13 @@ public sealed class VantageACI
             // Not a failure of the action: the user took the mouse or keyboard,
             // and nothing after that was sent. A batch stops at that step too.
             CommonUtils.LogDiagnostic("aci-user-took-over", $"action={action.Action}");
+            UserTookOver = true;
             return new ActionResult(ActionOutcome.Success, UserTookOverException.Feedback);
         }
     }
+
+    /// <summary>True when the last action was stopped partway because the user used the mouse or keyboard.</summary>
+    internal bool UserTookOver { get; private set; }
 
     /// <summary>The name of an element in the latest window observation, without using the observation up.</summary>
     internal string? PeekElementName(string? windowId, string? observationId, int? elementIndex) =>
@@ -540,7 +545,7 @@ public sealed class VantageACI
                     else
                         WindowsAutomationService.LeftClick(x, y);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not UserTookOverException)
                 {
                     // SetCursorPos / SendInput can fail under MSIX sandbox,
                     // locked RDP cursor, off-screen during multi-monitor

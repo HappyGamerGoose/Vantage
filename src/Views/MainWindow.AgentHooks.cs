@@ -269,23 +269,26 @@ public sealed partial class MainWindow
                 ContentDialog? dialog = null;
                 using var origin = new InputOriginGuard();
                 if (!origin.Watching) CommonUtils.LogDiagnostic("approval-input-watch-unavailable", string.Empty);
+                var allowed = false;
                 try
                 {
                     dialog = BuildApprovalDialog(request, origin);
                     using var hide = timeout.Token.Register(() => _self.DispatcherQueue.TryEnqueue(() => dialog.Hide()));
                     var result = await dialog.ShowAsync();
-                    answer.TrySetResult(result == ContentDialogResult.Primary && !timeout.IsCancellationRequested);
+                    allowed = result == ContentDialogResult.Primary && !timeout.IsCancellationRequested;
                 }
                 catch (Exception ex)
                 {
                     CommonUtils.LogDiagnostic("approval-dialog-failed", ex.Message);
-                    answer.TrySetResult(false);
                 }
                 finally
                 {
                     // Back out of the way, with the window the run was using in front again.
                     _self.MinimizeForAgentCapture();
                     if (previous != IntPtr.Zero) NativeInterop.SetForegroundWindow(previous);
+                    // Only then does the run go on: answered first, the step could
+                    // start while Vantage was still in front, and its keys were refused.
+                    answer.TrySetResult(allowed);
                 }
             }))
             {

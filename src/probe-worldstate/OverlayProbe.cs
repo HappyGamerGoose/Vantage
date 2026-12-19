@@ -209,6 +209,15 @@ internal static class OverlayProbe
             GetWindowRect(bar, out var moved);
             var steppedAside = underBefore && guardError is null && moved.Top != rect.Top && WindowFromPoint(centre) != bar;
 
+            // The guards look through the bar too: a click aimed under it is a
+            // click on what is below, not on Vantage, and is not refused for that.
+            var movedCentre = new POINT { X = (moved.Left + moved.Right) / 2, Y = (moved.Top + moved.Bottom) / 2 };
+            var underMoved = WindowFromPoint(movedCentre) == bar;
+            var target = WindowLookup.FromPoint(movedCentre.X, movedCentre.Y, 1.0);
+            GetWindowRect(bar, out var movedBack);
+            var lookedThrough = underMoved && movedBack.Top != moved.Top && (target is null || target.Pid != (uint)Environment.ProcessId);
+            moved = movedBack;
+
             // The Stop button calls back.
             SetCursorPos(moved.Right - 20, (moved.Top + moved.Bottom) / 2);
             await Task.Delay(50);
@@ -259,19 +268,42 @@ internal static class OverlayProbe
             var (afterX, afterY) = WindowsAutomationService.GetCursorPositionLogical();
             var takeoverOk = interrupted.Outcome == ActionOutcome.Success
                 && interrupted.Description == UserTookOverException.Feedback
+                && aci.UserTookOver
                 && Math.Abs(afterX - cursorX) <= 1 && Math.Abs(afterY - cursorY) <= 1;
+
+            // A click is stopped the same way, not reported as a failed click. No
+            // click can be sent here: every press is refused once the user acts.
+            UserInputWatcher.BeginAction();
+            await Task.Delay(20);
+            UserInputWatcher.NoteInputForTest(press: false);
+            ActionResult clickInterrupted;
+            try
+            {
+                clickInterrupted = await aci.ExecuteAsync(
+                    CommonUtils.ParseAgentAction($"{{\"action\":\"click\",\"x\":{(cursorX > 200 ? cursorX - 60 : cursorX + 60)},\"y\":{(cursorY > 200 ? cursorY - 60 : cursorY + 60)},\"num_clicks\":2}}")!, CancellationToken.None);
+            }
+            finally
+            {
+                UserInputWatcher.EndAction();
+            }
+            (afterX, afterY) = WindowsAutomationService.GetCursorPositionLogical();
+            var clickTakeoverOk = clickInterrupted.Outcome == ActionOutcome.Success
+                && clickInterrupted.Description == UserTookOverException.Feedback
+                && aci.UserTookOver
+                && Math.Abs(afterX - cursorX) <= 1 && Math.Abs(afterY - cursorY) <= 1;
+            if (!clickTakeoverOk) Console.WriteLine($"click: {clickInterrupted.Outcome} {clickInterrupted.Description}");
 
             overlay.Dispose();
             await Task.Delay(200);
             var gone = !AgentOverlay.Shown && AgentOverlay.BarWindow == IntPtr.Zero;
 
             Console.WriteLine(
-                $"shown={shown} excluded={excluded} (differing {differing}/{withBar.Length}) steppedAside={steppedAside} stop={stopWorks} " +
+                $"shown={shown} excluded={excluded} (differing {differing}/{withBar.Length}) steppedAside={steppedAside} lookedThrough={lookedThrough} stop={stopWorks} " +
                 $"ring={ringShown} ringPassesClicks={ringPassesClicks} ringFaded={ringFaded} ownInputIgnored={ownInputIgnored} " +
-                $"takeover={takeoverOk} gone={gone}");
+                $"takeover={takeoverOk} clickTakeover={clickTakeoverOk} gone={gone}");
             if (guardError is not null) Console.WriteLine("guard: " + guardError.Message);
-            return shown && excluded && steppedAside && stopWorks && ringShown && ringPassesClicks && ringFaded
-                && ownInputIgnored && takeoverOk && gone;
+            return shown && excluded && steppedAside && lookedThrough && stopWorks && ringShown && ringPassesClicks && ringFaded
+                && ownInputIgnored && takeoverOk && clickTakeoverOk && gone;
         }
         finally
         {

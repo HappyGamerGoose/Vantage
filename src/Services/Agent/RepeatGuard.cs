@@ -29,6 +29,7 @@ internal sealed class RepeatGuard
     };
 
     private readonly List<string> _recent = new();
+    private bool _lastRegistered;
 
     /// <summary>
     /// Records the action and returns how many times in a row it has now come up.
@@ -38,9 +39,11 @@ internal sealed class RepeatGuard
     {
         // Waiting and scrolling have no target to get wrong and repeat honestly,
         // and the check for no visible progress already covers a dead scroll.
+        _lastRegistered = false;
         if (action.Action.Trim().ToLowerInvariant() is "done" or "fail" or "wait" or "scroll" or "scroll_xy") return 0;
 
         _recent.Add(KeyFor(action, controls ?? Array.Empty<UiControl>()));
+        _lastRegistered = true;
         if (_recent.Count > KeptActions) _recent.RemoveAt(0);
 
         var repeats = 1;
@@ -53,7 +56,22 @@ internal sealed class RepeatGuard
     /// that keeps finding new passages looks like a repeat but is doing what the
     /// app told it to do.
     /// </summary>
-    public void Clear() => _recent.Clear();
+    public void Clear()
+    {
+        _recent.Clear();
+        _lastRegistered = false;
+    }
+
+    /// <summary>
+    /// Takes back the action just registered. One held for the user's input, or
+    /// stopped partway because they took the mouse, never really ran, so sending
+    /// it again is no repeat.
+    /// </summary>
+    public void ForgetLast()
+    {
+        if (_lastRegistered && _recent.Count > 0) _recent.RemoveAt(_recent.Count - 1);
+        _lastRegistered = false;
+    }
 
     private int CyclesAtEnd(int length)
     {
