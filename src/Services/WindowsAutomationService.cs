@@ -759,9 +759,13 @@ public sealed class WindowsAutomationService
 
     public static void MoveMouse(int logicalX, int logicalY)
     {
+        // The pointer is the user's once they move it.
+        UserInputWatcher.ThrowIfUserTookOver();
         var (px, py) = LogicalToPhysical(logicalX, logicalY);
+        AgentOverlay.KeepClearOf(px, py);
         if (!SetCursorPos(px, py))
             throw new InvalidOperationException($"SetCursorPos failed (logical=({logicalX},{logicalY}) → physical=({px},{py})).");
+        AgentOverlay.MarkPoint(px, py);
         MarkSyntheticInput();
     }
 
@@ -1120,10 +1124,13 @@ public sealed class WindowsAutomationService
         // the one under the pointer. Releasing keys is always allowed, so a refused
         // step can never leave Ctrl or Shift held down.
         const uint PressOrWheel = 0x0002 | 0x0008 | 0x0020 | 0x0800 | 0x1000;
-        if (inputs.Any(input => input.Type == INPUT_KEYBOARD && (input.Data.Keyboard.dwFlags & KEYEVENTF_KEYUP) == 0))
-            SelfInputGuard.CheckKeys();
-        if (inputs.Any(input => input.Type == INPUT_MOUSE && (input.Data.Mouse.dwFlags & PressOrWheel) != 0))
-            SelfInputGuard.CheckCursor();
+        var keyDown = inputs.Any(input => input.Type == INPUT_KEYBOARD && (input.Data.Keyboard.dwFlags & KEYEVENTF_KEYUP) == 0);
+        var press = inputs.Any(input => input.Type == INPUT_MOUSE && (input.Data.Mouse.dwFlags & PressOrWheel) != 0);
+        // Once the user uses the mouse or keyboard, the rest of the action is not
+        // sent, so its keys never mix with theirs.
+        if (keyDown || press) UserInputWatcher.ThrowIfUserTookOver();
+        if (keyDown) SelfInputGuard.CheckKeys();
+        if (press) SelfInputGuard.CheckCursor();
         var sent = SendInput((uint)inputs.Length, inputs, InputSize);
         if (sent != inputs.Length)
             throw new InvalidOperationException(

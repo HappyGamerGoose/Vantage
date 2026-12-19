@@ -156,9 +156,11 @@ public sealed class Worker
         double temperature = 0.0,
         bool textOnly = false,
         Func<ApprovalRequest, CancellationToken, Task<bool>>? approve = null,
-        bool askBeforeRisky = true)
+        bool askBeforeRisky = true,
+        IRunHooks? hooks = null)
     {
         _approve = approve;
+        _hooks = hooks;
         _askBeforeRisky = askBeforeRisky;
         _aci = aci;
         _textOnly = textOnly;
@@ -195,6 +197,10 @@ public sealed class Worker
 
     // Risky commands wait for the user. Without a way to ask, they are refused.
     private readonly Func<ApprovalRequest, CancellationToken, Task<bool>>? _approve;
+    private readonly IRunHooks? _hooks;
+    // True when the last action left text typed but not entered, so an Enter
+    // in a chat app would send it.
+    private bool _lastActionTyped;
     // Off for unattended runs: risky commands then run on their own, unless
     // text on screen has tried to give orders, when they are refused.
     private readonly bool _askBeforeRisky;
@@ -334,6 +340,12 @@ public sealed class Worker
     /// </summary>
     public async Task<ActionResult> StepAsync(string instruction, CancellationToken ct)
     {
+        // The user's own mouse and keyboard come first: while they are in use,
+        // the run waits instead of taking a screenshot of a screen in motion.
+        // The wait is not part of the step's timing.
+        await WaitForUserAsync(ct);
+        _hooks?.OnStatus($"Step {_turnCount + 1} · Looking at the screen");
+
         // Timing breakdown for the verbose log. Wall-clock per phase; lets
         // the user (and me) attribute slow steps to the right thing (LLM
         // round-trip vs local execution vs verifier). Captured even if the
@@ -357,6 +369,8 @@ public sealed class Worker
                 await Task.Run(ScreenSampler.Capture, ct), FirstCaptureSettleMs, () => null, ct);
         }
 
+        // Input after this moment may have changed what the screenshot shows.
+        var lookedAt = UserInputWatcher.Now;
         var captureSw = Stopwatch.StartNew();
         var frameAtLook = await Task.Run(ScreenSampler.Capture, ct);
         // The local frame above still drives the settle and change checks; only
@@ -623,6 +637,7 @@ public sealed class Worker
         // Generate plan + next action. Daily-quota hits bubble out as a
         // soft FailedFatal so the user sees a clear message instead of
         // the agent spinning on a 24-minute back-off.
+        _hooks?.OnStatus($"Step {_turnCount + 1} · Deciding what to do");
         var generatorSw = Stopwatch.StartNew();
         string plan;
         try
@@ -894,6 +909,7 @@ public sealed class Worker
                     : "runs a command after text on screen tried to give the AI orders")
             .Where(step => !WithinTaskOrUnattended(step))
             .ToList();
+        var approvedThisStep = false;
         if (riskySteps.Count > 0)
         {
             var risky = riskySteps.Count == 1
@@ -950,6 +966,10 @@ public sealed class Worker
                 if (allowed)
                 {
                     _taskContext.RecordSystemEvent($"The user allowed: {risky.What.ToLowerInvariant()} ({string.Join(", ", risky.Reasons)})");
+                    // The user saw this step and allowed it: their clicks in the
+                    // dialog are not a change to the screen, and no countdown follows.
+                    approvedThisStep = true;
+                    lookedAt = UserInputWatcher.Now;
                 }
                 else
                 {
@@ -1122,6 +1142,47 @@ public sealed class Worker
             skipVerification = true;
         }
 
+        // The user's own input wins. After they clicked or typed, the screenshot
+        // this action was planned from may be out of date, so the model looks
+        // again. A mouse that only moved changes nothing on screen, so the run
+        // waits for it to stop and then goes on.
+        // A step the user has just allowed was seen by them as it is, so their
+        // clicks in the dialog and the mouse moving off it do not count.
+        if (!actionWasSanitized && !approvedThisStep && ActionSummary.SendsInput(action) && UserInputWatcher.ActedSince(lookedAt))
+        {
+            var pressed = UserInputWatcher.PressedSince(lookedAt);
+            await WaitForUserAsync(ct);
+            if (pressed || NativeInterop.GetForegroundWindow() != controlsWindow)
+            {
+                const string userActed =
+                    "NOT DONE: nothing was done. The user used the mouse or keyboard after this screenshot was taken, so the screen may have changed. " +
+                    "Look at the new screenshot and decide again. The user's own input always comes first.";
+                CommonUtils.LogDiagnostic("worker-user-acted-held", $"turn={_turnCount + 1} pressed={pressed}");
+                HoldAction(userActed);
+                return new ActionResult(ActionOutcome.Success, userActed);
+            }
+        }
+
+        // A step that cannot be undone waits a few seconds with a countdown on
+        // screen, so the user can stop a message, post, payment or permanent
+        // deletion they did not mean. The task asking for it is not enough: the
+        // model can pick the wrong recipient or send half a message.
+        if (!actionWasSanitized && !approvedThisStep && _hooks is { CanShowHold: true }
+            && IrreversibleStep.Find(action, controls, _aci.PeekElementName, worldState.ForegroundProcess, worldState.ForegroundTitle, _lastActionTyped) is { } undoable)
+        {
+            if (!await CountDownAsync(undoable, ct))
+            {
+                await WaitForUserAsync(ct);
+                var interrupted =
+                    $"NOT DONE: nothing was done. Vantage waited before it would {undoable}, and the user used the mouse or keyboard meanwhile. " +
+                    "Look at the new screenshot: if it still needs doing and the task asks for it, send the same action again.";
+                CommonUtils.LogDiagnostic("worker-hold-interrupted", $"turn={_turnCount + 1} what=\"{undoable}\"");
+                HoldAction(interrupted);
+                return new ActionResult(ActionOutcome.Success, interrupted);
+            }
+        }
+        _hooks?.OnStatus($"Step {_turnCount + 1} · {ActionSummary.For(action, controls)}");
+
         // Every action that can change the screen is followed by a settle, so
         // the next screenshot never shows a half-finished transition. Whether
         // the outcome is also judged is a separate decision below.
@@ -1131,8 +1192,19 @@ public sealed class Worker
         if (settlePlan.NoChangeBudgetMs > 0) preFrame = await Task.Run(ScreenSampler.Capture, ct);
 
         var executeSw = Stopwatch.StartNew();
-        var result = await _aci.ExecuteAsync(action, ct);
+        // From here, the user's input stops the action partway.
+        UserInputWatcher.BeginAction();
+        ActionResult result;
+        try
+        {
+            result = await _aci.ExecuteAsync(action, ct);
+        }
+        finally
+        {
+            UserInputWatcher.EndAction();
+        }
         executeSw.Stop();
+        _lastActionTyped = result.Outcome == ActionOutcome.Success && IrreversibleStep.LeavesTyped(action);
         // Whatever is left typed on a line is read with the next turn's text.
         foreach (var (hwnd, leftOnLine) in CommandRisk.PendingTexts(action, stepContext))
         {
@@ -1413,6 +1485,44 @@ public sealed class Worker
             $"controls={controls.Count} " +
             $"outcome={result.Outcome}");
         return result;
+    }
+
+    /// <summary>Waits while the user is using the mouse or keyboard, with the on-screen status saying so.</summary>
+    private async Task WaitForUserAsync(CancellationToken ct)
+    {
+        var waited = await UserInputWatcher.WaitUntilQuietAsync(() =>
+        {
+            _hooks?.OnPaused(true);
+            CommonUtils.LogDiagnostic("worker-paused-for-user", $"turn={_turnCount + 1}");
+        }, ct);
+        if (waited) _hooks?.OnPaused(false);
+    }
+
+    /// <summary>
+    /// Counts down before a step that cannot be undone. False when the user used
+    /// the mouse or keyboard meanwhile; Stop and Escape end the run as always.
+    /// </summary>
+    private async Task<bool> CountDownAsync(string what, CancellationToken ct)
+    {
+        var from = UserInputWatcher.Now;
+        CommonUtils.LogDiagnostic("worker-hold-started", $"turn={_turnCount + 1} what=\"{what}\"");
+        try
+        {
+            for (var left = IrreversibleStep.HoldSeconds; left > 0; left--)
+            {
+                _hooks?.OnHold(what, left);
+                for (var tick = 0; tick < 10; tick++)
+                {
+                    await Task.Delay(100, ct);
+                    if (UserInputWatcher.ActedSince(from)) return false;
+                }
+            }
+            return true;
+        }
+        finally
+        {
+            _hooks?.OnHold(null, 0);
+        }
     }
 
     /// <summary>Ends the turn with no desktop action and tells the model why.</summary>

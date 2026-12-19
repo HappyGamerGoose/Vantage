@@ -53,8 +53,8 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
-    /// Escape remains an immediate manual abort. Normal keyboard and mouse
-    /// activity no longer cancels the run.
+    /// Escape remains an immediate manual abort. Other keyboard and mouse
+    /// activity pauses the run (see UserInputWatcher) but never ends it.
     /// </summary>
     private Task RunPanicMonitorAsync(CancellationToken token)
     {

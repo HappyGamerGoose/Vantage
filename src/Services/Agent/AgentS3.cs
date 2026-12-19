@@ -46,7 +46,8 @@ public sealed class AgentS3
             temperature: temperature,
             textOnly: textOnly,
             approve: hooks.RequestApprovalAsync,
-            askBeforeRisky: askBeforeRisky);
+            askBeforeRisky: askBeforeRisky,
+            hooks: hooks);
     }
 
     /// <summary>
@@ -128,4 +129,22 @@ public interface IRunHooks
 
     /// <summary>Asks the user to allow a risky step. A host that cannot ask refuses.</summary>
     Task<bool> RequestApprovalAsync(ApprovalRequest request, CancellationToken ct) => Task.FromResult(false);
+
+    /// <summary>What the run is doing now, in a few words, for the on-screen status.</summary>
+    void OnStatus(string text) { }
+
+    /// <summary>True while the run waits for the user to leave the mouse and keyboard alone.</summary>
+    void OnPaused(bool paused) { }
+
+    /// <summary>
+    /// The countdown before a step that cannot be undone: what it would do and
+    /// the seconds left, or null when the countdown is over.
+    /// </summary>
+    void OnHold(string? what, int secondsLeft) { }
+
+    /// <summary>
+    /// True when the host can show the countdown before a step that cannot be
+    /// undone. A host that cannot show it skips the wait, since nobody could stop it.
+    /// </summary>
+    bool CanShowHold => false;
 }

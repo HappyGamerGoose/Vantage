@@ -58,5 +58,9 @@
     <Compile Include="..\Services\LocalPreferences.cs" Link="LocalPreferences.cs" />
     <Compile Include="..\Services\ProviderStore.cs" Link="ProviderStore.cs" />
     <Compile Include="..\Services\VisionCapability.cs" Link="VisionCapability.cs" />
+    <Compile Include="..\Services\UserInputWatcher.cs" Link="UserInputWatcher.cs" />
+    <Compile Include="..\Services\AgentOverlay.cs" Link="AgentOverlay.cs" />
+    <Compile Include="..\Services\Agent\IrreversibleStep.cs" Link="IrreversibleStep.cs" />
+    <Compile Include="..\Services\Agent\ActionSummary.cs" Link="ActionSummary.cs" />
   </ItemGroup>
 </Project>

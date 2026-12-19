@@ -178,6 +178,10 @@ public sealed partial class MainWindow
         var agentRunCts = CancellationTokenSource.CreateLinkedTokenSource(token);
         _agentRunCts = agentRunCts;
         var panicTask = RunPanicMonitorAsync(agentRunCts.Token);
+        // The user's mouse and keyboard pause the run, and a bar on screen shows
+        // each step with a Stop button, since Vantage's own window is hidden.
+        var inputWatch = UserInputWatcher.Start();
+        var overlay = AgentOverlay.Begin(() => DispatcherQueue.TryEnqueue(StopResponse));
         // If a command ends Vantage before the run does, the next start puts
         // the settings and providers back from this copy.
         var snapshotRun = RunSnapshot.Begin();
@@ -225,6 +229,8 @@ public sealed partial class MainWindow
         }
         finally
         {
+            overlay.Dispose();
+            inputWatch.Dispose();
             agentRunCts.Cancel();
             try { await panicTask; } catch { /* expected on abort */ }
             agentRunCts.Dispose();

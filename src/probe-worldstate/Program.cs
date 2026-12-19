@@ -1800,6 +1800,119 @@ if (args.Contains("--input-origin-live", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
+if (args.Contains("--overlay-look", StringComparer.OrdinalIgnoreCase))
+{
+    var lookPath = args.SkipWhile(a => !a.Equals("--overlay-look", StringComparison.OrdinalIgnoreCase)).Skip(1).FirstOrDefault()
+        ?? Path.Combine(Path.GetTempPath(), "vantage-overlay.png");
+    Environment.ExitCode = await Vantage.Probe.OverlayProbe.LookAsync(lookPath) ? 0 : 1;
+    return;
+}
+
+if (args.Contains("--overlay-live", StringComparer.OrdinalIgnoreCase))
+{
+    Environment.ExitCode = await Vantage.Probe.OverlayProbe.RunAsync() ? 0 : 1;
+    return;
+}
+
+if (args.Contains("--run-guard-self-test", StringComparer.OrdinalIgnoreCase))
+{
+    // Steps that cannot be undone are found from the button, the keys in a mail
+    // or chat app, or the command, and look-alikes are not; the bar's step names
+    // never show typed text; and the user's input stops an action and is waited out.
+    AgentAction Act(string json) => CommonUtils.ParseAgentAction(json)!;
+    UiControl Named(string name, string role) => new(name, role, true, false, 10, 10, 100, 30);
+    var mailControls = new List<UiControl>
+    {
+        Named("To", "edit"), Named("Send", "button"), Named("Sent Items", "tree-item"), Named("Send to", "menu-item"), Named("Send (Ctrl+Enter)", "button"),
+    };
+    string? Find(string json, string process = "notepad", string title = "Untitled - Notepad", bool typed = false,
+        Func<string?, string?, int?, string?>? element = null) =>
+        IrreversibleStep.Find(Act(json), mailControls, element, process, title, typed);
+    bool Sends(string? what) => what is not null && what.StartsWith("send the message", StringComparison.Ordinal);
+
+    var cases = new (string Name, bool Ok)[]
+    {
+        ("send button by number", Find("{\"action\":\"click\",\"control\":1}", "olk", "Mail - Outlook") == "click \"Send\""),
+        ("send with its shortcut in the name", Find("{\"action\":\"click\",\"control\":4}", "olk", "Mail - Outlook") == "click \"Send\""),
+        ("sent items is not send", Find("{\"action\":\"click\",\"control\":2}", "olk", "Mail - Outlook") is null),
+        ("send to is not send", Find("{\"action\":\"click\",\"control\":3}", "explorer", "Downloads") is null),
+        ("a text box is not a button", Find("{\"action\":\"click\",\"control\":0}", "olk", "Mail - Outlook") is null),
+        ("described send button", Find("{\"action\":\"click\",\"description\":\"the blue Send button at the bottom of the message\"}", "chrome", "Inbox - Gmail") == "click \"Send\""),
+        ("quoted post button", Find("{\"action\":\"click\",\"description\":\"the 'Post' button above the feed\"}", "msedge", "Home / X") == "click \"Post\""),
+        ("send icon", Find("{\"action\":\"click\",\"description\":\"paper plane send icon in the chat box\"}", "chrome", "WhatsApp") is not null),
+        ("place order", Find("{\"action\":\"click\",\"description\":\"Place your order button\"}", "chrome", "Checkout") == "click \"Place your order\""),
+        ("empty recycle bin", Find("{\"action\":\"click\",\"description\":\"Empty Recycle Bin\"}", "explorer", "Recycle Bin") == "click \"Empty Recycle Bin\""),
+        ("right click on send", Find("{\"action\":\"click\",\"control\":1,\"button\":\"right\"}", "olk", "Mail - Outlook") is null),
+        ("post office is not post", Find("{\"action\":\"click\",\"description\":\"the Post office link\"}", "chrome", "Royal Mail") is null),
+        ("search button", Find("{\"action\":\"click\",\"description\":\"the Search button\"}", "chrome", "Google") is null),
+        ("element from an observation", Find("{\"action\":\"click_element\",\"window_id\":\"w1\",\"observation_id\":\"o1\",\"element_index\":7}", "explorer", "Downloads",
+            element: (w, o, i) => w == "w1" && o == "o1" && i == 7 ? "Delete permanently" : null) == "click \"Delete permanently\""),
+        ("ctrl+enter in outlook", Sends(Find("{\"action\":\"key\",\"keys\":[\"ctrl\",\"enter\"]}", "olk", "Message"))),
+        ("ctrl+enter in notepad", Find("{\"action\":\"key\",\"keys\":[\"ctrl\",\"enter\"]}") is null),
+        ("alt+s in a gmail tab", Sends(Find("{\"action\":\"press_key\",\"combo\":\"alt+s\"}", "chrome", "Compose - Gmail"))),
+        ("shift+delete in explorer", Find("{\"action\":\"key\",\"keys\":[\"shift\",\"delete\"]}", "explorer", "Downloads") is { } forGood && forGood.Contains("for good")),
+        ("shift+delete in notepad cuts", Find("{\"action\":\"key\",\"keys\":[\"shift\",\"delete\"]}") is null),
+        ("enter after typing in teams", Sends(Find("{\"action\":\"key\",\"keys\":[\"Return\"]}", "ms-teams", "Chat | Microsoft Teams", typed: true))),
+        ("enter with nothing typed in teams", Find("{\"action\":\"key\",\"keys\":[\"Return\"]}", "ms-teams", "Chat | Microsoft Teams") is null),
+        ("enter after typing in notepad", Find("{\"action\":\"key\",\"keys\":[\"Return\"]}", typed: true) is null),
+        ("type and enter in whatsapp", Sends(Find("{\"action\":\"type\",\"text\":\"on my way\",\"enter\":true}", "chrome", "WhatsApp"))),
+        ("type and enter in a search box", Find("{\"action\":\"type\",\"text\":\"weather\",\"enter\":true}", "chrome", "Google") is null),
+        ("batch types then sends", Sends(Find("{\"action\":\"batch\",\"steps\":[{\"action\":\"type\",\"text\":\"hi\"},{\"action\":\"key\",\"keys\":[\"enter\"]}]}", "slack", "general - Slack"))),
+        ("batch types then starts a new line", Find("{\"action\":\"batch\",\"steps\":[{\"action\":\"type\",\"text\":\"hi\"},{\"action\":\"key\",\"keys\":[\"shift\",\"enter\"]}]}", "slack", "general - Slack") is null),
+        ("paste then enter in discord", Sends(Find("{\"action\":\"batch\",\"steps\":[{\"action\":\"key\",\"keys\":[\"ctrl\",\"v\"]},{\"action\":\"key\",\"keys\":[\"enter\"]}]}", "discord", "Discord"))),
+        ("send-mailmessage", Find("{\"action\":\"run_powershell\",\"command\":\"Send-MailMessage -To a@b.example -SmtpServer smtp.b.example\"}") is not null),
+        ("an ordinary command", Find("{\"action\":\"run_powershell\",\"command\":\"Get-ChildItem\"}") is null),
+        ("leaves typed", IrreversibleStep.LeavesTyped(Act("{\"action\":\"type\",\"text\":\"hello\"}"))
+            && !IrreversibleStep.LeavesTyped(Act("{\"action\":\"type\",\"text\":\"hello\",\"enter\":true}"))
+            && !IrreversibleStep.LeavesTyped(Act("{\"action\":\"batch\",\"steps\":[{\"action\":\"type\",\"text\":\"x\"},{\"action\":\"click\",\"control\":1}]}"))
+            && IrreversibleStep.LeavesTyped(Act("{\"action\":\"key\",\"keys\":[\"ctrl\",\"v\"]}"))),
+        ("step names", ActionSummary.For(Act("{\"action\":\"click\",\"control\":1}"), mailControls) == "Clicking \"Send\""
+            && ActionSummary.For(Act("{\"action\":\"type\",\"text\":\"x\",\"description\":\"the To box\"}"), mailControls) == "Typing into the To box"
+            && ActionSummary.For(Act("{\"action\":\"key\",\"keys\":[\"ctrl\",\"s\"]}"), mailControls) == "Pressing Ctrl+S"
+            && ActionSummary.For(Act("{\"action\":\"launch_app\",\"executable\":\"notepad.exe\"}"), mailControls) == "Opening notepad"
+            && ActionSummary.For(Act("{\"action\":\"batch\",\"steps\":[{\"action\":\"key\",\"keys\":[\"ctrl\",\"a\"]},{\"action\":\"type\",\"text\":\"x\"}]}"), mailControls) == "2 steps, starting with pressing Ctrl+A"),
+        ("typed text never shown", !ActionSummary.For(Act("{\"action\":\"type\",\"text\":\"hunter2\"}"), mailControls).Contains("hunter2")
+            && !ActionSummary.For(Act("{\"action\":\"type_text\",\"text\":\"hunter2\"}"), mailControls).Contains("hunter2")),
+        ("which steps send input", ActionSummary.SendsInput(Act("{\"action\":\"click\",\"control\":1}"))
+            && !ActionSummary.SendsInput(Act("{\"action\":\"read_text\",\"find\":\"x\"}"))
+            && ActionSummary.SendsInput(Act("{\"action\":\"batch\",\"steps\":[{\"action\":\"read_text\",\"find\":\"x\"},{\"action\":\"type\",\"text\":\"y\"}]}"))
+            && !ActionSummary.SendsInput(Act("{\"action\":\"done\"}"))),
+    };
+
+    // The user's input during an action stops the rest of it; only a click or
+    // key counts as a press; and the run waits until the user is done.
+    Exception? Try(Action check)
+    {
+        try { check(); return null; }
+        catch (Exception ex) { return ex; }
+    }
+    UserInputWatcher.ResetForTest();
+    var start = UserInputWatcher.Now;
+    var neverActed = !UserInputWatcher.ActedSince(0) && UserInputWatcher.LastInputAt == 0;
+    var notWaitingWhenIdle = !await UserInputWatcher.WaitUntilQuietAsync(null, CancellationToken.None);
+    UserInputWatcher.BeginAction();
+    var quietAllowed = Try(UserInputWatcher.ThrowIfUserTookOver) is null;
+    await Task.Delay(20);
+    UserInputWatcher.NoteInputForTest(press: false);
+    var moveOnly = UserInputWatcher.ActedSince(start) && !UserInputWatcher.PressedSince(start);
+    var stopped = Try(UserInputWatcher.ThrowIfUserTookOver) is UserTookOverException;
+    UserInputWatcher.EndAction();
+    var allowedAfter = Try(UserInputWatcher.ThrowIfUserTookOver) is null;
+    UserInputWatcher.NoteInputForTest(press: true);
+    var pressed = UserInputWatcher.PressedSince(start);
+    var waitedFor = 0;
+    var clock = System.Diagnostics.Stopwatch.StartNew();
+    var waited = await UserInputWatcher.WaitUntilQuietAsync(() => waitedFor++, CancellationToken.None);
+    var waitOk = waited && waitedFor == 1 && clock.ElapsedMilliseconds >= UserInputWatcher.QuietMs - 150;
+    UserInputWatcher.ResetForTest();
+    var watcherOk = neverActed && notWaitingWhenIdle && quietAllowed && moveOnly && stopped && allowedAfter && pressed && waitOk;
+
+    foreach (var (name, ok) in cases.Where(c => !c.Ok)) Console.WriteLine("FAIL " + name);
+    Console.WriteLine($"cases={cases.Count(c => c.Ok)}/{cases.Length} watcher={watcherOk} (never={neverActed} idle={notWaitingWhenIdle} quiet={quietAllowed} move={moveOnly} stopped={stopped} after={allowedAfter} pressed={pressed} wait={waitOk})");
+    Environment.ExitCode = cases.All(c => c.Ok) && watcherOk ? 0 : 1;
+    return;
+}
+
 if (args.Contains("--run-snapshot-self-test", StringComparer.OrdinalIgnoreCase))
 {
     // In a throwaway folder, never Vantage's own: a run whose files were

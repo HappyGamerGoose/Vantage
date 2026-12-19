@@ -583,18 +583,23 @@ public static class WindowsAppManager
     private static uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize)
     {
         const uint PressOrWheel = 0x0002 | 0x0008 | 0x0020 | 0x0800 | 0x1000;
-        if (pInputs.Any(input => input.type == INPUT_KEYBOARD && (input.data.Keyboard.dwFlags & KEYEVENTF_KEYUP) == 0))
-            SelfInputGuard.CheckKeys();
-        if (pInputs.Any(input => input.type == INPUT_MOUSE && (input.data.Mouse.dwFlags & PressOrWheel) != 0))
+        var keyDown = pInputs.Any(input => input.type == INPUT_KEYBOARD && (input.data.Keyboard.dwFlags & KEYEVENTF_KEYUP) == 0);
+        var press = pInputs.Any(input => input.type == INPUT_MOUSE && (input.data.Mouse.dwFlags & PressOrWheel) != 0);
+        // Once the user uses the mouse or keyboard, the rest of the action is not sent.
+        if (keyDown || press) UserInputWatcher.ThrowIfUserTookOver();
+        if (keyDown) SelfInputGuard.CheckKeys();
+        if (press)
         {
             // A click that first moves the pointer lands where it moves to.
             var move = pInputs.FirstOrDefault(input => input.type == INPUT_MOUSE && (input.data.Mouse.dwFlags & MOUSEEVENTF_ABSOLUTE) != 0);
             if ((move.data.Mouse.dwFlags & MOUSEEVENTF_ABSOLUTE) != 0)
             {
                 var (width, height, originX, originY) = VirtualScreen();
-                SelfInputGuard.CheckPoint(
-                    originX + (int)((long)move.data.Mouse.dx * width / 65535),
-                    originY + (int)((long)move.data.Mouse.dy * height / 65535));
+                var x = originX + (int)((long)move.data.Mouse.dx * width / 65535);
+                var y = originY + (int)((long)move.data.Mouse.dy * height / 65535);
+                AgentOverlay.KeepClearOf(x, y);
+                AgentOverlay.MarkPoint(x, y);
+                SelfInputGuard.CheckPoint(x, y);
             }
             else SelfInputGuard.CheckCursor();
         }

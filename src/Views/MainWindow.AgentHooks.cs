@@ -28,6 +28,8 @@ public sealed partial class MainWindow
         private DateTimeOffset _lastSave = DateTimeOffset.UtcNow;
         private DateTimeOffset _stepStartedAt = DateTimeOffset.UtcNow;
         private readonly string _snapshotRun;
+        // What the on-screen bar said last, to show again after a pause or countdown.
+        private string _status = "Starting";
 
         public MainWindowAgentHooks(
             MainWindow self,
@@ -202,6 +204,27 @@ public sealed partial class MainWindow
             });
         }
 
+        public void OnStatus(string text)
+        {
+            _status = text;
+            AgentOverlay.SetStatus(text);
+        }
+
+        public void OnPaused(bool paused)
+        {
+            if (paused) AgentOverlay.SetStatus("Paused while you use the mouse or keyboard", AgentOverlay.Tone.Paused);
+            else AgentOverlay.SetStatus(_status);
+        }
+
+        public void OnHold(string? what, int secondsLeft)
+        {
+            if (what is null) AgentOverlay.SetStatus(_status);
+            else AgentOverlay.SetStatus($"About to {what} in {secondsLeft} · move the mouse to hold", AgentOverlay.Tone.Hold);
+        }
+
+        // Nobody could stop a countdown they cannot see.
+        public bool CanShowHold => AgentOverlay.Shown;
+
         private static readonly TimeSpan ApprovalTimeout = TimeSpan.FromMinutes(2);
         // Long enough that a key already on its way, or one sent the moment the
         // dialog appears, cannot allow the step.
@@ -216,6 +239,8 @@ public sealed partial class MainWindow
         public Task<bool> RequestApprovalAsync(ApprovalRequest request, CancellationToken ct)
         {
             var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            AgentOverlay.SetStatus("Waiting for you to allow a step in Vantage", AgentOverlay.Tone.Paused);
+            _ = answer.Task.ContinueWith(_ => AgentOverlay.SetStatus(_status), TaskScheduler.Default);
             if (!_self.DispatcherQueue.TryEnqueue(async () =>
             {
                 var previous = NativeInterop.GetForegroundWindow();

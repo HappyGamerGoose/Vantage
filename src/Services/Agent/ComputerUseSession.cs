@@ -45,6 +45,20 @@ internal sealed class ComputerUseSession
         "click_element" or "click_window_xy" or "scroll_window" or
         "drag_window" or "set_value" or "type_window_text" or "press_window_key";
 
+    /// <summary>The name of an element in the latest observation, which stays usable.</summary>
+    public string? PeekElementName(string? windowId, string? observationId, int? elementIndex)
+    {
+        if (elementIndex is null) return null;
+        lock (_gate)
+        {
+            if (_current is not { } observation
+                || !string.Equals(observation.Id, observationId?.Trim(), StringComparison.Ordinal)
+                || !string.Equals(observation.WindowId, windowId?.Trim(), StringComparison.OrdinalIgnoreCase))
+                return null;
+            return observation.Elements.TryGetValue(elementIndex.Value, out var element) ? element.Name : null;
+        }
+    }
+
     public void Invalidate()
     {
         Observation? stale;

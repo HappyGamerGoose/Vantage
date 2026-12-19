@@ -160,8 +160,22 @@ public sealed class VantageACI
         // LastGroundingMs after ExecuteAsync returns to feed its verbose log.
         _groundingMs = 0;
 
-        return await ExecuteCoreAsync(action, ct);
+        try
+        {
+            return await ExecuteCoreAsync(action, ct);
+        }
+        catch (UserTookOverException)
+        {
+            // Not a failure of the action: the user took the mouse or keyboard,
+            // and nothing after that was sent. A batch stops at that step too.
+            CommonUtils.LogDiagnostic("aci-user-took-over", $"action={action.Action}");
+            return new ActionResult(ActionOutcome.Success, UserTookOverException.Feedback);
+        }
     }
+
+    /// <summary>The name of an element in the latest window observation, without using the observation up.</summary>
+    internal string? PeekElementName(string? windowId, string? observationId, int? elementIndex) =>
+        _computerUse.PeekElementName(windowId, observationId, elementIndex);
 
     private async Task<ActionResult> ExecuteCoreAsync(AgentAction action, CancellationToken ct)
     {
@@ -273,6 +287,10 @@ public sealed class VantageACI
             };
         }
         catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (UserTookOverException)
         {
             throw;
         }
