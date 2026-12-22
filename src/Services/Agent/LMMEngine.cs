@@ -543,6 +543,17 @@ public sealed class OpenAICompatEngine : LMMEngine
                 ? c.GetString() ?? "" : "";
             var finish = choice.TryGetProperty("finish_reason", out var fr) && fr.ValueKind == JsonValueKind.String ? fr.GetString() : "?";
 
+            // Some models answer with a native tool call even though no tools were
+            // offered, and leave the text empty. The call is the action in another
+            // form: read as empty, three of them in a row stopped the run with the
+            // model's answer thrown away each time.
+            if (string.IsNullOrWhiteSpace(text) && ActionFromToolCalls(msg) is { } fromCall)
+            {
+                text = fromCall.Json;
+                CommonUtils.LogDiagnostic("openai-tool-call-as-action",
+                    $"model={Model} finish_reason={finish} calls={fromCall.Count} actions={string.Join(",", fromCall.Names)}");
+            }
+
             if (string.IsNullOrWhiteSpace(text))
             {
                 CommonUtils.LogDiagnostic("openai-empty-response",
@@ -581,6 +592,79 @@ public sealed class OpenAICompatEngine : LMMEngine
                          "Check the provider endpoint or switch models, then try again.",
                 body: ex.Message);
         }
+    }
+
+    /// <summary>
+    /// The action a reply gave as native tool calls instead of text, written as
+    /// the JSON action Vantage's prompt asks for, or null. A call named after an
+    /// action becomes that action with its arguments; a wrapper tool whose
+    /// arguments already name the action is taken as it is. Several calls become
+    /// a batch, which the executor checks like any other.
+    /// </summary>
+    internal static (string Json, int Count, IReadOnlyList<string> Names)? ActionFromToolCalls(JsonElement message)
+    {
+        if (message.ValueKind != JsonValueKind.Object) return null;
+        var steps = new List<JsonObject>();
+        if (message.TryGetProperty("tool_calls", out var calls) && calls.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var call in calls.EnumerateArray())
+            {
+                if (call.ValueKind == JsonValueKind.Object && call.TryGetProperty("function", out var function)
+                    && StepFromToolCall(function) is { } step)
+                    steps.Add(step);
+            }
+        }
+        // The older single-call form.
+        else if (message.TryGetProperty("function_call", out var legacy) && StepFromToolCall(legacy) is { } step)
+        {
+            steps.Add(step);
+        }
+        if (steps.Count == 0) return null;
+
+        var names = steps.Select(step => step["action"]!.GetValue<string>()).ToList();
+        if (steps.Count == 1) return (steps[0].ToJsonString(), 1, names);
+        var batch = new JsonArray();
+        foreach (var step in steps) batch.Add(step);
+        return (new JsonObject { ["action"] = "batch", ["steps"] = batch }.ToJsonString(), steps.Count, names);
+    }
+
+    private static JsonObject? StepFromToolCall(JsonElement function)
+    {
+        if (function.ValueKind != JsonValueKind.Object) return null;
+        var name = function.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString()?.Trim() : null;
+
+        JsonObject arguments;
+        if (!function.TryGetProperty("arguments", out var raw) || raw.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            arguments = new JsonObject();
+        }
+        else
+        {
+            try
+            {
+                // Arguments come as a JSON string, though some servers send the object itself.
+                var node = raw.ValueKind == JsonValueKind.String
+                    ? (string.IsNullOrWhiteSpace(raw.GetString()) ? new JsonObject() : JsonNode.Parse(raw.GetString()!))
+                    : JsonNode.Parse(raw.GetRawText());
+                if (node is not JsonObject parsed) return null;
+                arguments = parsed;
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        if (arguments["action"] is JsonValue inner && inner.TryGetValue<string>(out var innerName) && !string.IsNullOrWhiteSpace(innerName))
+            return arguments;
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        var step = new JsonObject { ["action"] = name };
+        foreach (var (key, value) in arguments)
+        {
+            if (key.Equals("action", StringComparison.OrdinalIgnoreCase)) continue;
+            step[key] = value?.DeepClone();
+        }
+        return step;
     }
 
     /// <summary>

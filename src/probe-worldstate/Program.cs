@@ -2167,6 +2167,42 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
                 reply = max >= 4096 ? hiddenAnswer : hiddenCutOff;
             else if (model == "plain")
                 reply = "{\"choices\":[{\"message\":{\"content\":\"1 2\"},\"finish_reason\":\"stop\"}]}";
+            // The action sent as native tool calls, with no text, though no tools were offered.
+            else if (model is "toolcall" or "toolcalls" or "wrapper" or "badcall")
+            {
+                JsonObject ToolCall(string name, JsonNode arguments) => new()
+                {
+                    ["id"] = "call_1", ["type"] = "function",
+                    ["function"] = new JsonObject { ["name"] = name, ["arguments"] = arguments },
+                };
+                var toolCalls = model switch
+                {
+                    "toolcall" => new JsonArray { ToolCall("launch_app", JsonValue.Create("{\"executable\":\"chrome\"}")!) },
+                    "toolcalls" => new JsonArray
+                    {
+                        ToolCall("key", new JsonObject { ["keys"] = new JsonArray { "ctrl", "l" } }),
+                        ToolCall("type", JsonValue.Create("{\"text\":\"chatgpt.com\",\"enter\":true}")!),
+                    },
+                    "wrapper" => new JsonArray { ToolCall("computer", JsonValue.Create("{\"action\":\"click\",\"control\":3}")!) },
+                    _ => new JsonArray { ToolCall("launch_app", JsonValue.Create("{\"executable\":")!) },
+                };
+                reply = new JsonObject
+                {
+                    ["choices"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["finish_reason"] = "tool_calls",
+                            ["message"] = new JsonObject
+                            {
+                                ["role"] = "assistant", ["content"] = null,
+                                ["reasoning_content"] = "We need to open Chrome first.",
+                                ["tool_calls"] = toolCalls,
+                            },
+                        },
+                    },
+                }.ToJsonString();
+            }
             // A gateway that answers 200 with an error, or with a web page.
             else if (model == "gateway-error")
                 reply = "{\"error\":{\"message\":\"Upstream provider failed\",\"code\":502}}";
@@ -2228,6 +2264,21 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
     var hs1 = await Call("hidden-strict", 2048); // effort rejected -> room alone
     var hs2 = await Call("hidden-strict", 2048); // remembers the rejection
     var sealedReply = await Call("sealed", 2048); // empty with sealed reasoning -> asked again, not given up
+    // An action sent as a tool call is read as the action, in one request.
+    var oneCall = await Call("toolcall", 2048);
+    var twoCalls = await Call("toolcalls", 2048);
+    var wrapped = await Call("wrapper", 2048);
+    var badCall = await Call("badcall", 2048);
+    AgentAction? ActionOf(string text) => CommonUtils.ParseAgentAction(CommonUtils.ExtractLastJsonBlock(text));
+    var toolCallOk =
+        ActionOf(oneCall.Text) is { Action: "launch_app" } launch && launch.GetString("executable") == "chrome" && oneCall.Requests.Count == 1
+        && ActionOf(twoCalls.Text) is { Action: "batch" } batch && batch.GetActionList("steps") is { Count: 2 } steps
+        && steps[0].Action == "key" && steps[0].GetStringList("keys").SequenceEqual(new[] { "ctrl", "l" })
+        && steps[1].Action == "type" && steps[1].GetString("text") == "chatgpt.com" && steps[1].GetBool("enter", false)
+        && ActionOf(wrapped.Text) is { Action: "click" } click && click.GetInt("control") == 3
+        // Arguments that are not JSON leave the reply empty, as before.
+        && string.IsNullOrWhiteSpace(badCall.Text);
+    Console.WriteLine($"ToolCallActionsValid={toolCallOk} one=\"{oneCall.Text}\" two=\"{twoCalls.Text}\" wrapped=\"{wrapped.Text}\" requests={oneCall.Requests.Count}");
 
     // A reply of 200 with no answer in it gives a clear message, not "The given
     // key was not present in the dictionary" or a JSON parse error.
@@ -2288,7 +2339,7 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
     Console.WriteLine($"ReasoningModelHandlingValid={ok} learn={r1.Requests.Count} warm={r2.Requests.Count} strict={s1.Requests.Count}/{s2.Requests.Count} plain={p1.Requests.Count}");
     Console.WriteLine($"HiddenThinkingHandlingValid={hiddenOk} learn={h1.Requests.Count} warm={h2.Requests.Count} strict={hs1.Requests.Count}/{hs2.Requests.Count}");
     Console.WriteLine($"HiddenThinkingUsageValid={usageOk}");
-    Environment.ExitCode = ok && hiddenOk && usageOk && replyOk ? 0 : 1;
+    Environment.ExitCode = ok && hiddenOk && usageOk && replyOk && toolCallOk ? 0 : 1;
     return;
 }
 
