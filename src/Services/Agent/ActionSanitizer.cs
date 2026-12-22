@@ -60,7 +60,7 @@ public static class ActionSanitizer
             ["launch_path"]         = new SanitizationRule("app-target", "launch_path"),
             ["focus_app"]           = new SanitizationRule("app-target", "focus_app"),
             ["focus_window"]        = new SanitizationRule("app-target", "focus_window"),
-            ["run_powershell"]      = new SanitizationRule("pwsh-cmd", "run_powershell"),
+            [ShellDialect.Action]      = new SanitizationRule("pwsh-cmd", ShellDialect.Action),
         };
 
     private sealed record SanitizationRule(string Requires, string DisplayName);

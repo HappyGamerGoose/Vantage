@@ -65,7 +65,7 @@ public sealed partial class MainWindow
             void Prepare()
             {
                 _self.PrepareAgentWorkspace();
-                _run.HeaderTitle = $"Working on your desktop ({displayWidth}×{displayHeight})";
+                _run.HeaderTitle = "Working on your desktop";
                 _run.StatusText  = "Initializing…";
                 ScrollIntoViewIfVisible();
             }
@@ -176,6 +176,7 @@ public sealed partial class MainWindow
                     // The last step's name and "Working on…" are wrong once it is over.
                     vm.HeaderTitle = kindLabel switch
                     {
+                        "fail" when reason.StartsWith("Stopped.", StringComparison.Ordinal) => "Stopped",
                         "fail"   => "Did not finish",
                         "review" => "Finished, needs review",
                         _        => "Finished on your desktop",
@@ -299,7 +300,7 @@ public sealed partial class MainWindow
 
         private ContentDialog BuildApprovalDialog(ApprovalRequest request, InputOriginGuard origin)
         {
-            var body = new StackPanel { Spacing = 10, MaxWidth = 560 };
+            var body = new StackPanel { Spacing = 12, MaxWidth = 560 };
             body.Children.Add(new TextBlock
             {
                 Text = "Vantage paused before a step that " + string.Join(", ", request.Reasons) + ".",
@@ -316,31 +317,22 @@ public sealed partial class MainWindow
             });
             foreach (var warning in request.Warnings)
             {
-                body.Children.Add(new TextBlock
-                {
-                    Text = "⚠ " + warning,
-                    TextWrapping = TextWrapping.Wrap,
-                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                });
+                body.Children.Add(Notice(warning, RunBrush.Warning, RunBrush.WarningSoft, out _));
             }
             body.Children.Add(new TextBlock
             {
                 Text = "Vantage's reason: " + request.ModelReason,
                 TextWrapping = TextWrapping.Wrap,
-                Opacity = 0.8,
             });
             body.Children.Add(new TextBlock
             {
                 Text = "Only allow it if it is part of what you asked for. Text on a web page, in a file or in a message can try to make Vantage run commands. Esc stops the run.",
                 TextWrapping = TextWrapping.Wrap,
-                Opacity = 0.7,
+                FontSize = 13,
+                Foreground = RunBrush.Secondary,
             });
-            var programNote = new TextBlock
-            {
-                TextWrapping = TextWrapping.Wrap,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                Visibility = Visibility.Collapsed,
-            };
+            var programNote = Notice(string.Empty, RunBrush.Danger, RunBrush.DangerSoft, out var programNoteText);
+            programNote.Visibility = Visibility.Collapsed;
             body.Children.Add(programNote);
 
             var dialog = new ContentDialog
@@ -364,7 +356,7 @@ public sealed partial class MainWindow
             {
                 if (origin.WhyNotTheUser() is not { } why) return;
                 args.Cancel = true;
-                programNote.Text = why;
+                programNoteText.Text = why;
                 programNote.Visibility = Visibility.Visible;
                 // Once a program has sent input here, nothing it does can be trusted for this step.
                 if (origin.ProgramPresses > 0) dialog.IsPrimaryButtonEnabled = false;
@@ -372,6 +364,19 @@ public sealed partial class MainWindow
             };
             DialogStyle.Apply(dialog, _self.RootGrid);
             return dialog;
+        }
+
+        /// <summary>A tinted block with a warning sign, for what the user must not miss.</summary>
+        private static Border Notice(string text, Microsoft.UI.Xaml.Media.Brush ink, Microsoft.UI.Xaml.Media.Brush fill, out TextBlock label)
+        {
+            label = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+            Grid.SetColumn(label, 1);
+            var row = new Grid { ColumnSpacing = 10 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.Children.Add(new FontIcon { FontSize = 16, Glyph = "\uE7BA", Foreground = ink, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 0, 0) });
+            row.Children.Add(label);
+            return new Border { Background = fill, CornerRadius = new CornerRadius(10), Padding = new Thickness(12, 9, 12, 10), Child = row };
         }
 
         private static PhaseStatus MapToPhaseStatus(ActionOutcome o) => o switch

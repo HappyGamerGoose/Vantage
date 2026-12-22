@@ -1496,9 +1496,9 @@ if (args.Contains("--agent-loop-self-test", StringComparer.OrdinalIgnoreCase))
         try { Directory.Delete(resumeRoot, true); } catch { }
     }
 
-    var osOk = WorldStateProbe.OsName("Windows 10 Pro", "26300") == "Windows 11 Pro"
-        && WorldStateProbe.OsName("Windows 10 Pro", "19045") == "Windows 10 Pro"
-        && WorldStateProbe.OsName("Windows 10 Pro", null) == "Windows 10 Pro";
+    var osOk = SystemFacts.OsName("Windows 10 Pro", "26300") == "Windows 11 Pro"
+        && SystemFacts.OsName("Windows 10 Pro", "19045") == "Windows 10 Pro"
+        && SystemFacts.OsName("Windows 10 Pro", null) == "Windows 10 Pro";
 
     // An answer given to the user is held to the same standard as typed text.
     var answers = new FactLedger();
@@ -1538,7 +1538,7 @@ if (args.Contains("--agent-loop-self-test", StringComparer.OrdinalIgnoreCase))
     var aciSource = FindSource("Services", "Agent", "VantageACI.cs");
     var missingActions = aciSource is null
         ? new List<string>()
-        : promptActions.Where(name => !aciSource.Contains($"\"{name}\"", StringComparison.Ordinal)).ToList();
+        : promptActions.Where(name => !aciSource.Contains(name == ShellDialect.Action ? "ShellDialect.Action  =>" : $"\"{name}\"", StringComparison.Ordinal)).ToList();
     var docsOk = promptActions.Count > 20 && aciSource is not null && missingActions.Count == 0
         && !loopPrompt.Contains("snap_window", StringComparison.Ordinal);
 

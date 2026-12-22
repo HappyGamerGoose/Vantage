@@ -31,6 +31,7 @@ internal static class UserInputWatcher
     private const int WH_KEYBOARD_LL = 13;
     private const int WH_MOUSE_LL = 14;
     private const int WM_QUIT = 0x0012;
+    private const uint VK_ESCAPE = 0x1B;
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_SYSKEYDOWN = 0x0104;
     private const int WM_MOUSEMOVE = 0x0200;
@@ -121,6 +122,10 @@ internal static class UserInputWatcher
     private static long _lastMove;
     private static long _actionStartedAt = long.MaxValue;
 
+    // 1 once the user pressed Escape, until it is taken. A quick tap is over
+    // before the next look at the keyboard, and it must stop the run all the same.
+    private static int _escape;
+
     // Where the user's pointer last was, touched only on the hook thread.
     private static int _anchorX;
     private static int _anchorY;
@@ -139,6 +144,9 @@ internal static class UserInputWatcher
 
     /// <summary>True when the user clicked, scrolled or pressed a key, not only moved the mouse.</summary>
     public static bool PressedSince(long at) => Interlocked.Read(ref _lastPress) > at;
+
+    /// <summary>True once for each time the user pressed Escape.</summary>
+    public static bool TakeEscape() => Interlocked.Exchange(ref _escape, 0) != 0;
 
     /// <summary>Watches until the returned lease is disposed. Runs that overlap share one watcher.</summary>
     public static IDisposable Start()
@@ -168,6 +176,7 @@ internal static class UserInputWatcher
     {
         Interlocked.Exchange(ref _lastPress, 0);
         Interlocked.Exchange(ref _lastMove, 0);
+        Interlocked.Exchange(ref _escape, 0);
         _anchored = false;
         var ready = new ManualResetEventSlim();
         var thread = new Thread(() =>
@@ -219,7 +228,10 @@ internal static class UserInputWatcher
             {
                 var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
                 if ((info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) == 0)
+                {
                     Interlocked.Exchange(ref _lastPress, Now);
+                    if (info.vkCode == VK_ESCAPE) Interlocked.Exchange(ref _escape, 1);
+                }
             }
         }
         return CallNextHookEx(IntPtr.Zero, code, wParam, lParam);

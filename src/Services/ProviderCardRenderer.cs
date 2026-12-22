@@ -68,7 +68,6 @@ public static class ProviderCardRenderer
     public static UIElement Build(Provider provider, ProviderCardContext ctx)
     {
         var strokeBrush     = ctx.Brush("SoftStrokeBrush");
-        var subtleBrush     = ctx.Brush("SubtleSurfaceBrush");
         var accentBrush     = ctx.Brush("AccentBrush");
         var accentSoftBrush = ctx.Brush("AccentSoftBrush");
         var primaryTxt      = ctx.Brush("PrimaryTextBrush");
@@ -76,6 +75,8 @@ public static class ProviderCardRenderer
         var mutedTxt        = ctx.Brush("MutedTextBrush");
         var dangerBrush     = ctx.Brush("DangerBrush");
         var successBrush    = ctx.Brush("SuccessBrush");
+        var outlineButton   = (Style)ctx.Host.Resources["OutlineButtonStyle"];
+        var ghostButton     = (Style)ctx.Host.Resources["GhostIconButtonStyle"];
 
         // ======================== SUMMARY ROW ========================
         var headerGrid = new Grid
@@ -138,12 +139,12 @@ public static class ProviderCardRenderer
             ProviderStatus.Failed => dangerBrush,
             _                     => mutedTxt
         };
-        var countText = new TextBlock { FontSize = 12, Foreground = secondaryTxt, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        var countText = new TextBlock { FontSize = 12.5, Foreground = secondaryTxt, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         void UpdateCount()
         {
             var n = provider.Models.Count(m => !string.IsNullOrWhiteSpace(m.Id));
-            var tested = string.IsNullOrEmpty(provider.LastTestedText) ? string.Empty : "  ·  " + provider.LastTestedText;
-            countText.Text = $"{provider.StatusText}{tested}  ·  {(n == 1 ? "1 model" : $"{n} models")}";
+            var tested = provider.LastTestedAt is null ? string.Empty : " · " + provider.LastTestedText;
+            countText.Text = $"{provider.StatusText}{tested} · {(n == 1 ? "1 model" : $"{n} models")}";
         }
         UpdateCount();
         var summary = new StackPanel
@@ -161,11 +162,10 @@ public static class ProviderCardRenderer
 
         var testBtn = new Button
         {
-            Padding = new Thickness(12, 5, 12, 6),
-            CornerRadius = new CornerRadius(9),
+            Style = outlineButton,
             VerticalAlignment = VerticalAlignment.Center,
             Tag = provider,
-            Content = new TextBlock { FontSize = 12.5, Foreground = primaryTxt, Text = "Test" },
+            Content = new TextBlock { FontSize = 13, Text = "Test" },
         };
         testBtn.Click += async (s, _) =>
         {
@@ -206,8 +206,8 @@ public static class ProviderCardRenderer
         var fields = new Grid
         {
             ColumnSpacing = 12,
-            RowSpacing = 10,
-            Padding = new Thickness(20, 12, 20, 12),
+            RowSpacing = 14,
+            Padding = new Thickness(20, 16, 20, 16),
         };
         fields.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         fields.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -290,7 +290,7 @@ public static class ProviderCardRenderer
         modelsHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
         void HeaderCell(string text, int col)
         {
-            var t = new TextBlock { Text = text, FontSize = 11.5, Foreground = secondaryTxt };
+            var t = new TextBlock { Text = text, FontSize = 12, Foreground = secondaryTxt };
             Grid.SetColumn(t, col);
             modelsHeader.Children.Add(t);
         }
@@ -385,14 +385,14 @@ public static class ProviderCardRenderer
             var remove = new Button
             {
                 Width = 32, Height = 32,
-                Padding = new Thickness(0),
-                Background = new SolidColorBrush(Colors.Transparent),
-                BorderThickness = new Thickness(0),
-                CornerRadius = new CornerRadius(8),
+                Style = ghostButton,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
-                Content = new FontIcon { FontSize = 13, Foreground = dangerBrush, Glyph = "" },
+                Content = new FontIcon { FontSize = 12, Foreground = secondaryTxt, Glyph = "\uE711" },
             };
             ToolTipService.SetToolTip(remove, "Remove this model");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(remove, "Remove this model");
             remove.Click += (_, _) =>
             {
                 provider.Models.Remove(model);
@@ -432,21 +432,15 @@ public static class ProviderCardRenderer
 
         Button ModelActionButton(string glyph, string text)
         {
-            var b = new Button
-            {
-                Padding = new Thickness(10, 5, 10, 5),
-                Background = subtleBrush,
-                BorderThickness = new Thickness(0),
-                CornerRadius = new CornerRadius(8),
-            };
+            var b = new Button { Style = outlineButton };
             b.Content = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                Spacing = 6,
+                Spacing = 8,
                 Children =
                 {
                     new FontIcon { FontSize = 12, Foreground = secondaryTxt, Glyph = glyph },
-                    new TextBlock { FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = primaryTxt, Text = text },
+                    new TextBlock { FontSize = 13, Text = text },
                 }
             };
             return b;
@@ -500,11 +494,11 @@ public static class ProviderCardRenderer
         modelButtons.Children.Add(addModelBtn);
         modelButtons.Children.Add(browseBtn);
 
-        var modelsSection = new StackPanel { Spacing = 8, Margin = new Thickness(0, 6, 0, 0) };
+        var modelsSection = new StackPanel { Spacing = 10, Margin = new Thickness(0, 4, 0, 0) };
         modelsSection.Children.Add(new TextBlock
         {
             Text = "Models",
-            FontSize = 13,
+            FontSize = 14,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = primaryTxt,
         });
@@ -519,14 +513,13 @@ public static class ProviderCardRenderer
         // everyday Test and on/off controls in the summary row.
         var deleteBtn = new Button
         {
-            Margin = new Thickness(0, 4, 0, 0),
-            Padding = new Thickness(12, 5, 12, 6),
+            Height = 32,
+            Padding = new Thickness(12, 0, 12, 0),
+            Style = ghostButton,
             HorizontalAlignment = HorizontalAlignment.Right,
-            Background = new SolidColorBrush(Colors.Transparent),
-            BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(9),
+            VerticalContentAlignment = VerticalAlignment.Center,
             Tag = provider,
-            Content = new TextBlock { FontSize = 12.5, Foreground = dangerBrush, Text = "Remove provider" },
+            Content = new TextBlock { FontSize = 13, Foreground = dangerBrush, Text = "Remove provider" },
         };
         deleteBtn.Click += async (s, _) =>
         {

@@ -142,8 +142,10 @@ public sealed partial class MainWindow
         long requestVersion,
         bool allowDesktopControl)
     {
-        // Chat is the default. Screen capture and input are entered only
-        // when the user explicitly enabled Act for this message.
+        // Some desktops do not let a program see or control other windows. There
+        // the message is answered as chat, and the model says why it cannot act.
+        var desktopProblem = ShellDialect.DesktopProblem();
+        if (desktopProblem is not null) allowDesktopControl = false;
 
         var (activeProvider, blockedReason, textOnly) = await PickActiveProviderAsync(
             requiresVision: allowDesktopControl);
@@ -161,7 +163,7 @@ public sealed partial class MainWindow
 
         if (!allowDesktopControl)
         {
-            await BeginChatReplyAsync(conversation, activeProvider, requestVersion);
+            await BeginChatReplyAsync(conversation, activeProvider, requestVersion, desktopProblem);
             return;
         }
 
@@ -259,7 +261,8 @@ public sealed partial class MainWindow
     private async Task BeginChatReplyAsync(
         Conversation conversation,
         Provider activeProvider,
-        long requestVersion)
+        long requestVersion,
+        string? desktopProblem)
     {
         var responseCts = new CancellationTokenSource();
         _responseCts = responseCts;
@@ -280,10 +283,13 @@ public sealed partial class MainWindow
         {
             var engine = LMMEngine.Create(activeProvider);
             var agent = new LmmAgent(engine,
-                "You are Vantage, a calm, concise Windows assistant. " +
+                $"You are Vantage, a calm, concise {ShellDialect.SystemName} assistant. " +
                 "You are in Chat mode: you cannot see the user's screen and must not operate the PC. " +
-                "Answer questions and help plan normally. If the user asks you to perform an action on the PC, " +
-                "briefly ask them to enable Act for that instruction. Never claim an action was performed in Chat mode.");
+                "Answer questions and help plan normally. " +
+                (desktopProblem is null
+                    ? "If the user asks you to perform an action on the PC, briefly ask them to enable Act for that instruction. "
+                    : $"If the user asks you to perform an action on the PC, do not attempt it: tell them this, word for word, and then offer how to do it by hand. \"{desktopProblem}\" Write plain text, not Markdown. ") +
+                "Never claim an action was performed in Chat mode.");
 
             var history = conversation.Messages
                 .Where(m => !ReferenceEquals(m, assistantMessage)
@@ -442,7 +448,7 @@ public sealed partial class MainWindow
             StopButton.IsEnabled = true;
             RunStatusPill.Visibility = Visibility.Visible;
             RunStatusText.Text = "Running";
-            if (RootGrid.Resources["AccentBrush"] is Brush accent)
+            if (RootGrid.Resources["FocusEdgeBrush"] is Brush accent)
                 ComposerCard.BorderBrush = accent;
             StartRunStatusPulse();
         }
@@ -452,7 +458,8 @@ public sealed partial class MainWindow
             StopButton.Visibility = Visibility.Collapsed;
             StopButton.IsEnabled = false;
             RunStatusPill.Visibility = Visibility.Collapsed;
-            if (RootGrid.Resources["ComposerBorderBrush"] is Brush baseBorder)
+            var edge = InputBox.FocusState == FocusState.Unfocused ? "ComposerBorderBrush" : "FocusEdgeBrush";
+            if (RootGrid.Resources[edge] is Brush baseBorder)
                 ComposerCard.BorderBrush = baseBorder;
             StopRunStatusPulse();
         }

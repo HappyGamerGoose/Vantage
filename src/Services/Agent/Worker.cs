@@ -178,7 +178,7 @@ public sealed class Worker
 
         var workerPrompt = PROCEDURAL_MEMORY.ConstructSimpleWorkerProceduralMemory(
             platform, monitor.LogicalWidth, monitor.LogicalHeight, skippedActions: Array.Empty<string>());
-        if (textOnly) workerPrompt += PROCEDURAL_MEMORY.TEXT_ONLY_RULES;
+        if (textOnly) workerPrompt += ShellDialect.Localize(PROCEDURAL_MEMORY.TEXT_ONLY_RULES);
 
         _generator = new LmmAgent(
             engine,
@@ -319,7 +319,7 @@ public sealed class Worker
     {
         _textOnly = true;
         _aci.TextOnly = true;
-        _generator.AddSystemPrompt(_generator.SystemPrompt + PROCEDURAL_MEMORY.TEXT_ONLY_RULES);
+        _generator.AddSystemPrompt(_generator.SystemPrompt + ShellDialect.Localize(PROCEDURAL_MEMORY.TEXT_ONLY_RULES));
         _generator.DropImages();
         _reflector.DropImages();
     }
@@ -726,7 +726,7 @@ public sealed class Worker
 
             if (_emptyResponseStreak >= MaxEmptyStreak)
                 return new ActionResult(ActionOutcome.FailedFatal,
-                    $"aborted after {_emptyResponseStreak} consecutive empty LLM responses. See %LOCALAPPDATA%\\Vantage\\_diag.log for the provider's replies.");
+                    $"aborted after {_emptyResponseStreak} consecutive empty LLM responses. See {ShellDialect.DiagnosticLog} for the provider's replies.");
 
             return new ActionResult(ActionOutcome.Failed,
                 "LLM returned an empty response. Will prompt for a JSON action next turn.");
@@ -815,7 +815,7 @@ public sealed class Worker
             var challenge =
                 $"NOT DONE: BLOCKED_VALUE: nothing was typed, set or copied. {values} is not in TEXT_READ, command output or the task, and a value read from a screenshot is not reliable. " +
                 "Go back to the window that shows it and send {\"action\":\"read_text\",\"find\":\"<word next to the value>\"}, then copy the value from TEXT_READ. " +
-                "If you calculated it, do the sum with run_powershell. Sending the same value again will not work.";
+                $"If you calculated it, do the sum with {ShellDialect.Action}. Sending the same value again will not work.";
             HoldAction(challenge);
             return new ActionResult(ActionOutcome.Success, challenge);
         }
@@ -841,7 +841,7 @@ public sealed class Worker
         {
             var bareNameRefusal =
                 $"NOT DONE: nothing was typed. {bareName} has no folder, and this dialog may be showing a different folder from the one you want. " +
-                "Type the whole path, such as C:\\Users\\Name\\Documents\\notes.txt. If the file really belongs in the folder the dialog is showing, send the same action again.";
+                $"Type the whole path, such as {ShellDialect.ExamplePath}. If the file really belongs in the folder the dialog is showing, send the same action again.";
             HoldAction(bareNameRefusal);
             CommonUtils.LogDiagnostic("worker-bare-name-held", $"turn={_turnCount + 1} name={bareName}");
             return new ActionResult(ActionOutcome.Success, bareNameRefusal);
@@ -860,9 +860,9 @@ public sealed class Worker
         if (RequiredToolUse.NotepadRequired(_goal) && RequiredToolUse.WritesFileWithPowerShell(action))
         {
             const string notepadRefusal =
-                "NOT DONE: nothing was run. The task says to use Notepad, so every file is written in Notepad, not with run_powershell. " +
-                "Launch notepad, type the text with type_text, press ctrl+s and type the whole path in the File name box; for each further file press ctrl+n first. " +
-                "run_powershell may still create folders, compress, read files and work out values, as long as it writes no file.";
+                $"NOT DONE: nothing was run. The task says to use {ShellDialect.TextEditor}, so every file is written in {ShellDialect.TextEditor}, not with {ShellDialect.Action}. " +
+                $"Launch {ShellDialect.TextEditorCommand}, type the text with type_text, press ctrl+s and type the whole path in the File name box; for each further file press ctrl+n first. " +
+                $"{ShellDialect.Action} may still create folders, compress, read files and work out values, as long as it writes no file.";
             CommonUtils.LogDiagnostic("worker-powershell-write-held", $"turn={_turnCount + 1}");
             HoldAction(notepadRefusal);
             return new ActionResult(ActionOutcome.Success, notepadRefusal);
@@ -1003,8 +1003,8 @@ public sealed class Worker
         {
             var sumRefusal = _calculatorSumUnread is not null
                 ? $"NOT DONE: nothing was typed. The answer to {_calculatorSumUnread} has not been read, and Calculator shows only its latest answer, so it would be lost. " +
-                  "Send {\"action\":\"read_text\",\"find\":\"Display\"} now, then type the next sum."
-                : "NOT DONE: nothing was typed. Calculator shows only its latest answer, so type one sum, read its answer with {\"action\":\"read_text\",\"find\":\"Display\"}, and only then type the next.";
+                  $"Send {ShellDialect.CalculatorRead} now, then type the next sum."
+                : $"NOT DONE: nothing was typed. Calculator shows only its latest answer, so type one sum, read its answer with {ShellDialect.CalculatorRead}, and only then type the next.";
             CommonUtils.LogDiagnostic("worker-calculator-sum-held", $"turn={_turnCount + 1} unread={_calculatorSumUnread} sums={calculatorSums.Count}");
             HoldAction(sumRefusal);
             return new ActionResult(ActionOutcome.Success, sumRefusal);
@@ -1032,9 +1032,9 @@ public sealed class Worker
                 var calculatorRefusal =
                     (_calculatorRead
                         ? $"NOT DONE: the answer to {_calculatorSumUnread} was never read from Calculator. "
-                        : "NOT DONE: the task says to use the Windows Calculator, but no answer has been read from it. ") +
-                    "Open Calculator, type each sum, read the answer with {\"action\":\"read_text\",\"find\":\"Display\"}, " +
-                    "and use run_powershell only to round or format what Calculator showed. Then send `done` again.";
+                        : $"NOT DONE: the task says to use {ShellDialect.CalculatorName}, but no answer has been read from it. ") +
+                    $"Open Calculator, type each sum, read the answer with {ShellDialect.CalculatorRead}, " +
+                    $"and use {ShellDialect.Action} only to round or format what Calculator showed. Then send `done` again.";
                 HoldAction(calculatorRefusal);
                 CommonUtils.LogDiagnostic("worker-done-held-calculator", $"turn={_turnCount + 1}");
                 return new ActionResult(ActionOutcome.Success, calculatorRefusal);
@@ -1238,7 +1238,9 @@ public sealed class Worker
         if (action.Action.Equals("read_text", StringComparison.OrdinalIgnoreCase))
         {
             _valueBlocks = 0;
-            if (RequiredToolUse.IsCalculatorWindow(_aci.LastReadTitle) && !_aci.LastReadUnavailable && _aci.LastReadExcerpts.Count > 0)
+            if (RequiredToolUse.IsCalculatorWindow(_aci.LastReadTitle) && _aci.LastReadExcerpts.Count > 0
+                // Some calculators show nothing but the answer, which is little text but the one that counts.
+                && (!_aci.LastReadUnavailable || _aci.LastReadExcerpts.Any(passage => passage.Any(char.IsAsciiDigit))))
                 _calculatorRead = true;
             // Even an unreadable Calculator must not hold every later sum back.
             if (RequiredToolUse.IsCalculatorWindow(_aci.LastReadTitle)) _calculatorSumUnread = null;

@@ -39,6 +39,10 @@ public sealed class ProviderStore
     private const string ProtectedKeyPrefix = "dpapi:v1:";
     private static readonly byte[] KeyEntropy = Encoding.UTF8.GetBytes("Vantage.Provider.ApiKey.v1");
 
+    // Keys that could not be unlocked, as they were stored: the keyring may be
+    // locked now and open next time, so a save must not wipe them.
+    private readonly Dictionary<string, string> _lockedKeys = new(StringComparer.Ordinal);
+
     public string DataFolder { get; }
 
     public string ProviderFile { get; }
@@ -92,7 +96,9 @@ public sealed class ProviderStore
             foreach (var provider in custom)
             {
                 provider.Kind = ProviderKind.Custom;
-                provider.ApiKey = UnprotectApiKey(provider.ApiKey, out var wasLegacyPlaintext);
+                var stored = provider.ApiKey;
+                provider.ApiKey = UnprotectApiKey(stored, out var wasLegacyPlaintext);
+                if (provider.ApiKey.Length == 0 && !string.IsNullOrWhiteSpace(stored)) _lockedKeys[provider.Id] = stored;
                 foundLegacyPlaintextKey |= wasLegacyPlaintext;
                 // Files from before multi-model support only have DefaultModel;
                 // seed the selector label with the name the user already sees
@@ -179,7 +185,7 @@ public sealed class ProviderStore
         }
     }
 
-    private static Provider CloneForStorage(Provider provider)
+    private Provider CloneForStorage(Provider provider)
     {
         return new Provider
         {
@@ -188,7 +194,9 @@ public sealed class ProviderStore
             BuiltInKey = provider.BuiltInKey,
             Name = provider.Name,
             BaseUrl = provider.BaseUrl,
-            ApiKey = ProtectApiKey(provider.ApiKey),
+            ApiKey = string.IsNullOrWhiteSpace(provider.ApiKey) && _lockedKeys.TryGetValue(provider.Id, out var locked)
+                ? locked
+                : ProtectApiKey(provider.ApiKey),
             DefaultModel = provider.PrimaryModel?.Id ?? provider.DefaultModel,
             Models = provider.Models
                 .Where(m => !string.IsNullOrWhiteSpace(m.Id))

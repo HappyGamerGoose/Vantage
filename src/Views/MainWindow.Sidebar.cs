@@ -87,7 +87,7 @@ public sealed partial class MainWindow
     {
         ConversationList.SelectedItem = pageName == "chat" ? _activeConversation : null;
 
-        if (RootGrid.Resources["AccentSoftBrush"] is Brush selected)
+        if (RootGrid.Resources["SelectedBrush"] is Brush selected)
         {
             var clear = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
             SettingsButton.Background = pageName == "settings" ? selected : clear;
@@ -231,7 +231,6 @@ public sealed partial class MainWindow
         _animDurationMs = Math.Clamp(SidebarDurationMs * (distance / (SidebarExpandedWidth - SidebarCollapsedWidth)), 120.0, SidebarDurationMs);
 
         ToolTipService.SetToolTip(PaneToggleButton, expanding ? "Collapse sidebar" : "Expand sidebar");
-        PaneToggleGlyph.Glyph = expanding ? "\uE76B" : "\uE76C";
 
         ConversationPane.IsHitTestVisible = expanding;
         CollapsedSidebarCommands.IsHitTestVisible = !expanding;
@@ -339,7 +338,6 @@ public sealed partial class MainWindow
         PaneToggleButton.Margin = new Thickness(expanded ? PaneToggleExpandedMargin : 16.0, 0, 0, 0);
 
         ToolTipService.SetToolTip(PaneToggleButton, expanded ? "Collapse sidebar" : "Expand sidebar");
-        PaneToggleGlyph.Glyph = expanded ? "\uE76B" : "\uE76C";
 
         BrandText.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
         BrandText.Opacity = expanded ? 1.0 : 0.0;
@@ -370,11 +368,13 @@ public sealed partial class MainWindow
             if (PaneToggleButton.XamlRoot is not { } root || PaneToggleButton.ActualWidth <= 0) return;
             var scale = root.RasterizationScale;
             var origin = PaneToggleButton.TransformToVisual(null).TransformPoint(new Windows.Foundation.Point(0, 0));
-            var rect = new Windows.Graphics.RectInt32(
-                (int)Math.Round(origin.X * scale),
-                (int)Math.Round(origin.Y * scale),
-                (int)Math.Round(PaneToggleButton.ActualWidth * scale),
-                (int)Math.Round(PaneToggleButton.ActualHeight * scale));
+            var rect = new Windows.Graphics.RectInt32
+            {
+                X = (int)Math.Round(origin.X * scale),
+                Y = (int)Math.Round(origin.Y * scale),
+                Width = (int)Math.Round(PaneToggleButton.ActualWidth * scale),
+                Height = (int)Math.Round(PaneToggleButton.ActualHeight * scale),
+            };
             Microsoft.UI.Input.InputNonClientPointerSource.GetForWindowId(AppWindow.Id)
                 .SetRegionRects(Microsoft.UI.Input.NonClientRegionKind.Passthrough, new[] { rect });
         }
@@ -420,25 +420,100 @@ public sealed partial class MainWindow
 
     private void UpdateComposerFocus()
     {
-        var focusedBorder = (Brush)RootGrid.Resources["AccentBrush"];
+        var focusedBorder = (Brush)RootGrid.Resources["FocusEdgeBrush"];
         var composerBorder = (Brush)RootGrid.Resources["ComposerBorderBrush"];
         InputBox.GotFocus  += (_, _) => ComposerCard.BorderBrush = focusedBorder;
         InputBox.LostFocus += (_, _) => ComposerCard.BorderBrush = composerBorder;
+        UpdateSendLook();
+    }
+
+    /// <summary>Send stands out only once there is something to send.</summary>
+    private void InputBox_TextChanged(object sender, TextChangedEventArgs e) => UpdateSendLook();
+
+    private void UpdateSendLook() => SendButton.Opacity = string.IsNullOrWhiteSpace(InputBox.Text) ? 0.4 : 1.0;
+
+    private bool? _workspaceEmpty;
+    // A little more room below than above, so the group looks centred.
+    private const double StarterShare = 1.2;
+
+    /// <summary>
+    /// With no messages the composer sits in the middle, under the greeting.
+    /// Once a chat is open it moves to the bottom and the messages take the room.
+    /// </summary>
+    private void SetEmptyWorkspace(bool empty)
+    {
+        if (_workspaceEmpty == empty) return;
+        // Glide only for this change: left on, the transition would also run
+        // for every line the user types.
+        var glide = _workspaceEmpty is not null && Workspace.Visibility == Visibility.Visible;
+        _workspaceEmpty = empty;
+
+        if (glide)
+        {
+            ComposerHost.Transitions = new Microsoft.UI.Xaml.Media.Animation.TransitionCollection
+            {
+                new Microsoft.UI.Xaml.Media.Animation.RepositionThemeTransition(),
+            };
+            var settled = DispatcherQueue.CreateTimer();
+            settled.Interval = TimeSpan.FromMilliseconds(600);
+            settled.IsRepeating = false;
+            settled.Tick += (_, _) => ComposerHost.Transitions = null;
+            settled.Start();
+        }
+
+        EmptyState.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+        StarterPanel.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+        MessagesList.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
+        StarterRow.Height = empty ? new GridLength(StarterShare, GridUnitType.Star) : new GridLength(0);
+    }
+
+    private void Workspace_SizeChanged(object sender, SizeChangedEventArgs e) => FitStarters();
+
+    /// <summary>Two columns of starters, or one when narrow, and only as many as fit.</summary>
+    private void FitStarters()
+    {
+        const double rowHeight = 74;
+        var columns = Workspace.ActualWidth >= 560 ? 2 : 1;
+        var room = (Workspace.ActualHeight - ComposerHost.ActualHeight) * StarterShare / (1 + StarterShare);
+        var rows = Math.Max(0, (int)(room / rowHeight));
+
+        StarterPanel.ColumnDefinitions[1].Width = columns == 2 ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+        StarterPanel.ColumnSpacing = columns == 2 ? 10 : 0;
+        for (var i = 0; i < StarterPanel.Children.Count; i++)
+        {
+            var starter = (FrameworkElement)StarterPanel.Children[i];
+            Grid.SetRow(starter, i / columns);
+            Grid.SetColumn(starter, i % columns);
+            starter.Visibility = i / columns < rows ? Visibility.Visible : Visibility.Collapsed;
+        }
+        Greeting.FontSize = columns == 2 ? 36 : 28;
+        // In the smallest windows the heading alone has to do.
+        GreetingDetail.Visibility = room / StarterShare >= 145 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>The theme choices drop below their label when both no longer fit on one line.</summary>
+    private void ThemeRow_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        var narrow = e.NewSize.Width < 480;
+        Grid.SetRow(ThemeChoices, narrow ? 1 : 0);
+        Grid.SetColumn(ThemeChoices, narrow ? 1 : 2);
+        Grid.SetColumnSpan(ThemeChoices, narrow ? 2 : 1);
+        ThemeChoices.Margin = new Thickness(0, narrow ? 12 : 0, 0, 0);
     }
 
     private async void ClearHistoryButton_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new ContentDialog
         {
-            Title = "Clear All Chat History",
-            Content = "Are you sure you want to permanently delete all conversations? This action cannot be undone.",
-            PrimaryButtonText = "Delete All",
+            Title = "Clear all chat history?",
+            Content = "Every conversation will be deleted. This can't be undone.",
+            PrimaryButtonText = "Delete all",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = RootGrid.XamlRoot,
         };
 
-        DialogStyle.Apply(dialog, RootGrid);
+        DialogStyle.Apply(dialog, RootGrid, destructive: true);
         var result = await dialog.ShowAsync();
         if (result == ContentDialogResult.Primary)
         {
@@ -448,8 +523,8 @@ public sealed partial class MainWindow
             FilteredConversations.Clear();
             _activeConversation = null;
             MessagesList.ItemsSource = null;
-            EmptyState.Visibility = Visibility.Visible;
-            ConversationTitleBlock.Text = "New chat";
+            SetEmptyWorkspace(true);
+            ConversationTitleBlock.Text = string.Empty;
 
             await PersistAsync();
             ShowPage("chat");

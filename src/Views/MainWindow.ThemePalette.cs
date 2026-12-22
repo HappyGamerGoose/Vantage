@@ -107,7 +107,7 @@ public sealed partial class MainWindow
         PalettePicker.Children.Clear();
         foreach (var p in ThemeManager.Palettes)
         {
-            var accent = ThemeManager.ParseColor(p.Light.Accent)
+            var accent = ThemeManager.ParseColor(p.Swatch ?? p.Light.Accent)
                          ?? Color.FromArgb(255, 0, 120, 212);
             var card = BuildPaletteCard(p, accent);
             PalettePicker.Children.Add(card);
@@ -124,22 +124,22 @@ public sealed partial class MainWindow
     {
         var check = new FontIcon
         {
-            FontSize = 13,
-            Glyph = "",
+            FontSize = 14,
+            Glyph = "\uE73E",
             Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
             Visibility = Visibility.Collapsed,
         };
         var dot = new Grid
         {
-            Width = 34, Height = 34,
-            CornerRadius = new CornerRadius(17),
+            Width = 32, Height = 32,
+            CornerRadius = new CornerRadius(16),
             Background = new SolidColorBrush(swatchColor),
             Children = { check },
         };
         var ring = new Border
         {
-            Width = 44, Height = 44,
-            CornerRadius = new CornerRadius(22),
+            Width = 42, Height = 42,
+            CornerRadius = new CornerRadius(21),
             BorderThickness = new Thickness(2),
             BorderBrush = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             HorizontalAlignment = HorizontalAlignment.Center,
@@ -150,13 +150,14 @@ public sealed partial class MainWindow
         var button = new Button
         {
             Style = (Style)RootGrid.Resources["GhostIconButtonStyle"],
-            Width = 76, Height = 78,
-            Padding = new Thickness(0, 4, 0, 0),
+            Width = 72, Height = 72,
+            Padding = new Thickness(0, 5, 0, 0),
+            CornerRadius = new CornerRadius(10),
             VerticalContentAlignment = VerticalAlignment.Top,
             Tag = palette.Name,
             Content = new StackPanel
             {
-                Spacing = 3,
+                Spacing = 2,
                 Children =
                 {
                     ring,
@@ -181,7 +182,7 @@ public sealed partial class MainWindow
 
     private void HighlightActivePaletteCard()
     {
-        var currentName = LocalPreferences.GetString(PaletteKey, "Violet");
+        var currentName = LocalPreferences.GetString(PaletteKey, ThemeManager.DefaultPalette);
         foreach (var (name, parts) in _paletteSwatches)
         {
             var isActive = string.Equals(name, currentName, StringComparison.OrdinalIgnoreCase);
@@ -216,10 +217,10 @@ public sealed partial class MainWindow
     {
         if (!LocalPreferences.GetBool(ReferenceDesignPaletteKey, false))
         {
-            LocalPreferences.SetString(PaletteKey, "Violet");
+            LocalPreferences.SetString(PaletteKey, ThemeManager.DefaultPalette);
             LocalPreferences.SetBool(ReferenceDesignPaletteKey, true);
         }
-        var paletteName = LocalPreferences.GetString(PaletteKey, "Violet");
+        var paletteName = LocalPreferences.GetString(PaletteKey, ThemeManager.DefaultPalette);
         var modeTag = LocalPreferences.GetString(ThemeModeKey, "System");
         var mode = modeTag switch
         {

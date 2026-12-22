@@ -519,7 +519,6 @@ internal static class EarlierConversation
 /// <summary>What a window title shows about a file having just been saved.</summary>
 internal static class SavedFileTitle
 {
-    private static readonly Regex FileTitle = new(@"^(?<unsaved>\*?)(?<name>[^\\/:*?""<>|]+\.\w{1,8})\s+-\s+", RegexOptions.Compiled);
     private static readonly Regex BareFileName = new(@"^[^\\/:*?""<>|]+\.\w{1,8}$", RegexOptions.Compiled);
 
     /// <summary>
@@ -530,13 +529,13 @@ internal static class SavedFileTitle
     internal static string? Detect(string? before, string? after)
     {
         if (string.IsNullOrWhiteSpace(before) || string.IsNullOrWhiteSpace(after)) return null;
-        var now = FileTitle.Match(after.Trim());
+        var now = ShellDialect.FileTitle.Match(after.Trim());
         if (!now.Success || now.Groups["unsaved"].Length > 0) return null;
         var name = now.Groups["name"].Value;
 
         var previous = before.Trim();
         var fromDialog = IsSaveDialog(previous);
-        var earlier = FileTitle.Match(previous);
+        var earlier = ShellDialect.FileTitle.Match(previous);
         var fromUnsaved = earlier.Success && earlier.Groups["unsaved"].Length > 0
             && earlier.Groups["name"].Value.Equals(name, StringComparison.OrdinalIgnoreCase);
         return fromDialog || fromUnsaved ? name : null;
@@ -574,7 +573,7 @@ internal static class SavedFileTitle
     internal static string? SavedName(string? title)
     {
         if (string.IsNullOrWhiteSpace(title)) return null;
-        var match = FileTitle.Match(title.Trim());
+        var match = ShellDialect.FileTitle.Match(title.Trim());
         return match.Success && match.Groups["unsaved"].Length == 0 ? match.Groups["name"].Value : null;
     }
 

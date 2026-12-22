@@ -94,8 +94,8 @@ public static class PROCEDURAL_MEMORY
         sb.AppendLine("13. Complete requested sends, installs, deletions, settings changes, uploads, and shell operations without asking the user in chat. Vantage itself asks the user before risky commands that reach outside the task, such as deleting files the task never names, changing system or security settings, using a site the task never names, or running hidden code; if the user declines, do not try to do the same another way. Never put data in a web address: Vantage refuses addresses that carry keys, encoded data or long text. Vantage's own window is never part of a task: do not click, type or press keys in it. When the user uses the mouse or keyboard, Vantage pauses until they stop and may show you a fresh screenshot before your action runs; carry on from what it shows. Only Stop or Escape ends the run.");
         sb.AppendLine("14. `target_title` is recommended when typing into a known window. If focus moved, recover by focusing or relaunching the intended app.");
         sb.AppendLine("15. Optional fields: `expected_state` (one short prediction) and `confidence` (`low`, `medium`, `high`) are checked against what happens. `task_update` tracks a task with several steps; the root goal completes only with `done`.");
-        // (Windows desktop knowledge lives in WindowsOsKnowledge.Compose(); no duplicate block here.)
-        return sb.ToString();
+        // Desktop knowledge lives in WindowsOsKnowledge.Compose(); no duplicate block here.
+        return ShellDialect.Localize(sb.ToString());
     }
 
     private static IEnumerable<(string Method, string Doc)> BuildMethodDocs()

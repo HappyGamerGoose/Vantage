@@ -81,6 +81,15 @@ public static class ModelPickerDialog
         // The default presenter is narrower than the list and would cut it off.
         var presenter = new Style(typeof(FlyoutPresenter));
         presenter.Setters.Add(new Setter(FrameworkElement.MaxWidthProperty, 520.0));
+        presenter.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(20)));
+        if (anchor.XamlRoot?.Content is FrameworkElement appRoot)
+        {
+            // A flyout sits outside the page too, so it needs the same colours as a dialog.
+            presenter.Setters.Add(new Setter(FrameworkElement.RequestedThemeProperty, appRoot.ActualTheme));
+            presenter.Setters.Add(new Setter(Control.BackgroundProperty, BrushResolver.GetOrDefault("SurfaceElevatedBrush", Microsoft.UI.Colors.White)));
+            presenter.Setters.Add(new Setter(Control.BorderBrushProperty, BrushResolver.GetOrDefault("StrokeBrush", Microsoft.UI.Colors.Gray)));
+            DialogStyle.ShareBrushes(content, appRoot);
+        }
         var flyout = new Flyout { Content = content, Placement = FlyoutPlacementMode.Bottom, FlyoutPresenterStyle = presenter };
 
         var cts = new CancellationTokenSource();

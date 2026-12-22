@@ -35,6 +35,7 @@ public sealed class ChatMessage : INotifyPropertyChanged
                 OnPropertyChanged(nameof(BubbleBrush));
                 OnPropertyChanged(nameof(BubbleBorderBrush));
                 OnPropertyChanged(nameof(BubblePadding));
+                OnPropertyChanged(nameof(BubbleBorderThickness));
                 OnPropertyChanged(nameof(AuthorBrush));
                 OnPropertyChanged(nameof(AuthorDisplay));
                 OnPropertyChanged(nameof(CleanText));
@@ -69,10 +70,16 @@ public sealed class ChatMessage : INotifyPropertyChanged
     [JsonIgnore]
     public bool IsError
     {
-        get => _isError || (!string.IsNullOrEmpty(_text) &&
-            (_text.StartsWith("[Agent error", StringComparison.OrdinalIgnoreCase)
-             || _text.StartsWith("[Provider error", StringComparison.OrdinalIgnoreCase)
-             || _text.StartsWith("[Configuration", StringComparison.OrdinalIgnoreCase)));
+        get
+        {
+            if (_isError) return true;
+            // An error added after a run starts with the blank line that parts it from the run.
+            var text = _text.AsSpan().TrimStart();
+            return text.StartsWith("[Agent error", StringComparison.OrdinalIgnoreCase)
+                || text.StartsWith("[Agent aborted", StringComparison.OrdinalIgnoreCase)
+                || text.StartsWith("[Provider error", StringComparison.OrdinalIgnoreCase)
+                || text.StartsWith("[Configuration", StringComparison.OrdinalIgnoreCase);
+        }
         set => SetField(ref _isError, value);
     }
 
@@ -93,43 +100,21 @@ public sealed class ChatMessage : INotifyPropertyChanged
     [JsonIgnore]
     public string TimeLabel => CreatedAt.ToLocalTime().ToString("h:mm tt");
 
-    [JsonIgnore]
-    public HorizontalAlignment BubbleAlignment => Role.Equals("user", StringComparison.OrdinalIgnoreCase)
-        ? HorizontalAlignment.Right
-        : HorizontalAlignment.Left;
+    private bool IsUser => Role.Equals("user", StringComparison.OrdinalIgnoreCase);
 
     // User bubbles keep a tail-side corner; the assistant writes directly on
-    // the canvas with no bubble, except for errors.
+    // the page with no bubble, except for errors.
     [JsonIgnore]
-    public CornerRadius BubbleCornerRadius => Role.Equals("user", StringComparison.OrdinalIgnoreCase)
-        ? new CornerRadius(16, 16, 4, 16)
-        : new CornerRadius(14);
+    public CornerRadius BubbleCornerRadius => IsUser ? new CornerRadius(16, 16, 4, 16) : new CornerRadius(12);
 
     [JsonIgnore]
-    public Thickness BubblePadding => Role.Equals("user", StringComparison.OrdinalIgnoreCase) || IsError
-        ? new Thickness(14, 9, 14, 10)
-        : new Thickness(0, 3, 0, 0);
+    public Thickness BubblePadding => IsUser || IsError ? new Thickness(15, 10, 15, 11) : new Thickness(0);
 
     [JsonIgnore]
-    public double BubbleMaxWidth => Role.Equals("user", StringComparison.OrdinalIgnoreCase) ? 600 : double.PositiveInfinity;
+    public Thickness BubbleBorderThickness => new(IsUser || IsError ? 1 : 0);
 
     [JsonIgnore]
-    public Visibility AvatarVisibility => Role.Equals("user", StringComparison.OrdinalIgnoreCase)
-        ? Visibility.Collapsed
-        : Visibility.Visible;
-
-    [JsonIgnore]
-    public GridLength AvatarColumnWidth => Role.Equals("user", StringComparison.OrdinalIgnoreCase)
-        ? new GridLength(0)
-        : GridLength.Auto;
-
-    [JsonIgnore]
-    public double MessageColumnSpacing => Role.Equals("user", StringComparison.OrdinalIgnoreCase) ? 0 : 12;
-
-    [JsonIgnore]
-    public Visibility MetadataVisibility => Role.Equals("user", StringComparison.OrdinalIgnoreCase)
-        ? Visibility.Collapsed
-        : Visibility.Visible;
+    public double BubbleMaxWidth => IsUser ? 560 : double.PositiveInfinity;
 
     [JsonIgnore]
     public Visibility ImageVisibility => string.IsNullOrWhiteSpace(ImagePath) ? Visibility.Collapsed : Visibility.Visible;
@@ -138,9 +123,15 @@ public sealed class ChatMessage : INotifyPropertyChanged
     public Visibility TextVisibility => string.IsNullOrWhiteSpace(Text) ? Visibility.Collapsed : Visibility.Visible;
 
     [JsonIgnore]
-    public Visibility ContentVisibility => string.IsNullOrWhiteSpace(Text) && string.IsNullOrWhiteSpace(ImagePath)
-        ? Visibility.Collapsed
-        : Visibility.Visible;
+    public Visibility ContentVisibility =>
+        (string.IsNullOrWhiteSpace(Text) || RunSaysIt) && string.IsNullOrWhiteSpace(ImagePath)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+
+    /// <summary>The run card below already gives this text as the reason it ended.</summary>
+    private bool RunSaysIt =>
+        _agentRun is { IsFinished: true, TerminationLabel: { } reason }
+        && reason.Contains(CleanText.Trim(), StringComparison.Ordinal);
 
     [JsonIgnore]
     public ImageSource? ImageSource
@@ -203,7 +194,7 @@ public sealed class ChatMessage : INotifyPropertyChanged
         get
         {
             if (string.IsNullOrEmpty(_text)) return string.Empty;
-            var t = _text;
+            var t = _text.TrimStart();
             // "[Agent error] some message" → "some message"
             var bracket = t.IndexOf("] ", StringComparison.Ordinal);
             if (t.StartsWith("[", StringComparison.Ordinal) && bracket > 0 && bracket < 24)
@@ -223,12 +214,12 @@ public sealed class ChatMessage : INotifyPropertyChanged
         {
             if (_overrideBubbleBrush is { } b) return b;
             var key = IsError ? "BubbleErrorBrush"
-                    : Role.Equals("user", StringComparison.OrdinalIgnoreCase)
+                    : IsUser
                         ? "BubbleUserBrush"
                         : "BubbleAssistantBrush";
             return Vantage.Services.BrushResolver.GetOrDefault(key,
                 IsError ? Color.FromArgb(0xFF, 0xFB, 0xEE, 0xE8)
-                : Role.Equals("user", StringComparison.OrdinalIgnoreCase)
+                : IsUser
                     ? Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF)
                     : Color.FromArgb(0xFF, 0xEC, 0xF3, 0xFB));
         }
@@ -240,12 +231,12 @@ public sealed class ChatMessage : INotifyPropertyChanged
         get
         {
             var key = IsError ? "BubbleBorderErrorBrush"
-                    : Role.Equals("user", StringComparison.OrdinalIgnoreCase)
+                    : IsUser
                         ? "BubbleBorderUserBrush"
                         : "BubbleBorderAssistantBrush";
             return Vantage.Services.BrushResolver.GetOrDefault(key,
                 IsError ? Color.FromArgb(0xFF, 0xE9, 0xB9, 0xA7)
-                : Role.Equals("user", StringComparison.OrdinalIgnoreCase)
+                : IsUser
                     ? Color.FromArgb(0x14, 0x07, 0x14, 0x1A)
                     : Color.FromArgb(0x26, 0x00, 0x78, 0xD4));
         }
@@ -263,28 +254,6 @@ public sealed class ChatMessage : INotifyPropertyChanged
         }
     }
 
-    /// <summary>Approximate single-letter initial shown in the bubble avatar.</summary>
-    [JsonIgnore]
-    public string AuthorInitial => IsError ? "!" :
-        Role.Equals("user", StringComparison.OrdinalIgnoreCase) ? "Y" : "V";
-
-    [JsonIgnore]
-    public Brush AvatarBrush
-    {
-        get
-        {
-            var key = IsError ? "AvatarErrorBrush"
-                    : Role.Equals("user", StringComparison.OrdinalIgnoreCase)
-                        ? "AvatarUserBrush"
-                        : "AvatarAssistantBrush";
-            return Vantage.Services.BrushResolver.GetOrDefault(key,
-                IsError ? Color.FromArgb(0xFF, 0xFB, 0xEE, 0xE8)
-                : Role.Equals("user", StringComparison.OrdinalIgnoreCase)
-                    ? Color.FromArgb(0xFF, 0xE2, 0xE9, 0xEE)
-                    : Color.FromArgb(0xFF, 0xD6, 0xE7, 0xF8));
-        }
-    }
-
     public void AppendText(string text)
     {
         Text += text;
@@ -292,10 +261,7 @@ public sealed class ChatMessage : INotifyPropertyChanged
 
     /// <summary>
     /// Set when this assistant message hosts the live agent-run
-    /// visualization. The MessageBubble DataTemplate switches between
-    /// the text bubble and the structured view based on this flag —
-    /// turning the old "raw markdown" log into a stepper + progress
-    /// bar + counter strip.
+    /// visualization. AssistantMessageTemplate shows the run card when it is.
     /// </summary>
     [JsonIgnore]
     public bool IsAgentRun
@@ -321,6 +287,7 @@ public sealed class ChatMessage : INotifyPropertyChanged
         set
         {
             if (!SetField(ref _agentRun, value)) return;
+            OnPropertyChanged(nameof(ContentVisibility));
             OnPropertyChanged(nameof(AgentRunVisibility));
             OnPropertyChanged(nameof(SearchableText));
             OnPropertyChanged(nameof(CopyableText));
@@ -372,8 +339,7 @@ public sealed class ChatMessage : INotifyPropertyChanged
     /// <summary>
     /// Called by the history loader right after deserialization.
     /// Rebuilds the live <see cref="AgentRunViewModel"/> from the
-    /// snapshot so the chat surface can render the stepper, the
-    /// progress bar, the counter strip, and the termination card.
+    /// snapshot so the chat surface can show the run card again.
     /// No-op if the snapshot is null (e.g. a regular text-only
     /// assistant message, or a pre-v1.5.51 history file that
     /// predates this feature).
@@ -394,7 +360,7 @@ public sealed class ChatMessage : INotifyPropertyChanged
     /// when the message has any visible content — either accumulated
     /// text (a finished reply, or a streaming agent response with at
     /// least one token), or an active agent-run visualization (the
-    /// stepper / progress bar UI where the model is still mid-run).
+    /// run card, where the model is still mid-run).
     /// Hidden only for the truly empty case (e.g. an assistant message
     /// that hasn't received any tokens yet, where the agent-run UI
     /// also isn't up).

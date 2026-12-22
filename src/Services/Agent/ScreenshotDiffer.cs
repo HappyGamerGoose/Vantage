@@ -20,18 +20,6 @@ using Windows.Storage;
 
 namespace Vantage.Services.Agent;
 
-public sealed record ScreenshotDiff(
-    double TotalChangeRatio,
-    int ChangedPixelCount,
-    int TotalSamples,
-    double LargestHeatRegionSize,
-    string HotRegionSummary,
-    TimeSpan DecodeTime)
-{
-    public bool IsSignificant(double threshold = 0.01) =>
-        TotalChangeRatio >= threshold || LargestHeatRegionSize >= 0.05;
-}
-
 public static class ScreenshotDiffer
 {
     private const int ByteSampleStride = 64;        // byte stride for fast sample

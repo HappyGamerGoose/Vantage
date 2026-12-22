@@ -46,7 +46,15 @@
     <Compile Include="..\Services\Agent\ScreenSampler.cs" Link="ScreenSampler.cs" />
     <Compile Include="..\Services\Agent\ScreenOcr.cs" Link="ScreenOcr.cs" />
     <Compile Include="..\Services\Agent\CommandRisk.cs" Link="CommandRisk.cs" />
+    <Compile Include="..\Services\Agent\ActionWalk.cs" Link="ActionWalk.cs" />
+    <Compile Include="..\Services\Agent\OutboundData.cs" Link="OutboundData.cs" />
+    <Compile Include="..\Services\Agent\PromptInjection.cs" Link="PromptInjection.cs" />
+    <Compile Include="..\Services\Agent\ShellDialect.cs" Link="ShellDialect.cs" />
+    <Compile Include="..\Services\Agent\SystemFacts.cs" Link="SystemFacts.cs" />
+    <Compile Include="..\Services\Agent\ScreenGrab.cs" Link="ScreenGrab.cs" />
+    <Compile Include="..\Services\Agent\StepContext.cs" Link="StepContext.cs" />
     <Compile Include="..\Services\Agent\ScreenshotDiffer.cs" Link="ScreenshotDiffer.cs" />
+    <Compile Include="..\Services\Agent\ScreenshotDiff.cs" Link="ScreenshotDiff.cs" />
     <Compile Include="..\Services\Agent\LlmHedging.cs" Link="LlmHedging.cs" />
     <Compile Include="..\Services\Agent\FactLedger.cs" Link="FactLedger.cs" />
     <Compile Include="..\Services\Agent\RepeatGuard.cs" Link="RepeatGuard.cs" />

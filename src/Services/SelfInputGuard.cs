@@ -7,7 +7,6 @@
 // sent, so a batch that alt-tabs or clicks its way to Vantage is stopped at
 // the step that would have landed there.
 
-using System.Runtime.InteropServices;
 using Vantage.Common;
 
 namespace Vantage.Services;
@@ -19,17 +18,6 @@ internal static class SelfInputGuard
     public const string Refusal =
         "nothing was sent: Vantage's own window is in front or under the pointer, and it is never part of a task. " +
         "Switch to the app the task needs with focus_app or launch_app.";
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct POINT
-    {
-        public int X;
-        public int Y;
-    }
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetCursorPos(out POINT point);
 
     private static uint PidOf(IntPtr window)
     {
@@ -72,6 +60,6 @@ internal static class SelfInputGuard
     /// <summary>Throws when a click where the pointer is now would land in Vantage's own window.</summary>
     public static void CheckCursor()
     {
-        if (GetCursorPos(out var point)) CheckPoint(point.X, point.Y);
+        if (NativeInterop.GetCursorPos(out var point)) CheckPoint(point.X, point.Y);
     }
 }

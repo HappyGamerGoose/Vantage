@@ -113,7 +113,7 @@ public sealed partial class MainWindow
     {
         if (ConversationSubtitleBlock is null) return;
         ConversationSubtitleBlock.Text = choice is null
-            ? "Add a provider to start · Direct Windows desktop agent"
+            ? $"Add a provider to start · Direct {ShellDialect.SystemName} desktop agent"
             : $"{choice.Display} · {choice.Provider.Name}";
     }
 
@@ -286,14 +286,14 @@ public sealed partial class MainWindow
         var dialog = new ContentDialog
         {
             Title = "Remove provider?",
-            Content = $"This will remove \"{provider.Name}\" from Vantage. Any history referring to it will stay intact, but new requests will not use it.",
+            Content = $"Vantage will stop using \"{provider.Name}\". Your chats stay as they are.",
             PrimaryButtonText = "Remove",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = RootGrid.XamlRoot,
         };
 
-        DialogStyle.Apply(dialog, RootGrid);
+        DialogStyle.Apply(dialog, RootGrid, destructive: true);
         var result = await dialog.ShowAsync();
         if (result == ContentDialogResult.Primary)
         {
@@ -353,13 +353,15 @@ public sealed partial class MainWindow
             var labelBox = new TextBox { PlaceholderText = "Selector name", MinWidth = 0 };
             var removeBtn = new Button
             {
-                Width = 32, Height = 32, Padding = new Thickness(0),
-                Background = new SolidColorBrush(Colors.Transparent),
-                BorderThickness = new Thickness(0),
+                Width = 32, Height = 32,
+                Style = (Style)RootGrid.Resources["GhostIconButtonStyle"],
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
-                Content = new FontIcon { FontSize = 13, Glyph = "", Foreground = errorBrush },
+                Content = new FontIcon { FontSize = 12, Glyph = "\uE711", Foreground = secondaryTextBrush },
             };
             ToolTipService.SetToolTip(removeBtn, "Remove this model");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(removeBtn, "Remove this model");
             var row = new Grid { ColumnSpacing = 8 };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.3, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });

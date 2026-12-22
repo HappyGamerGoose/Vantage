@@ -1,28 +1,24 @@
 // SPDX-License-Identifier: MIT
 // Vantage — Models/AgentRunViewModel.cs
 //
-// Live view-model that backs the new agent-run visualization in
-// MainWindow.xaml. Replaces the old "text-only step log" with a
-// structured, observable state so XAML bindings can drive:
+// Live view-model behind the run card in MainWindow.xaml: a status badge and
+// title, one line that sums the run up, what the run found or why it ended,
+// and one row per step.
 //
-//   - A "running" pill in the header (animated dot)
-//   - A progress bar that ticks forward as phases complete
-//   - A vertical stepper — every step lights up as it finishes
-//   - A live counter strip (clicks / keys / types / waits / scroll / llm
-//     tokens / errors) for at-a-glance activity
-//   - A termination card (success / halted / error) at run completion
-//
-// Hooks call Mutate() to push mutations through the UI dispatcher so
-// bindings update on the UI thread. ObservableCollection<PhaseRecord>
-// drives an ItemsControl; PhaseRecord is itself INotifyPropertyChanged
-// so a phase's status / duration ticks live without rebuilding the list.
+// Hooks call Mutate() to push changes through the UI dispatcher so bindings
+// update on the UI thread. PhaseRecord raises its own changes, so a step's
+// status and time update without rebuilding the list.
 
 using System;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Media;
+using Vantage.Services;
+using Windows.UI;
 
 namespace Vantage.Models;
 
@@ -62,10 +58,6 @@ public sealed class AgentRunViewModel : INotifyPropertyChanged
     private string _statusText = "Initializing…";
     public string StatusText { get => _statusText; set => Set(ref _statusText, value); }
 
-    /// <summary>Compact trust/evidence line inspired by operator consoles.</summary>
-    private string _evidenceSummary = "Direct desktop control · screenshots stay bounded";
-    public string EvidenceSummary { get => _evidenceSummary; set => Set(ref _evidenceSummary, value); }
-
     /// <summary>Elapsed time clock — refreshed by the tick timer.</summary>
     public string ElapsedLabel
     {
@@ -101,9 +93,7 @@ public sealed class AgentRunViewModel : INotifyPropertyChanged
                     OnPropertyChanged(nameof(ElapsedLabel));
                 }
                 else _tickTimer?.Start();
-                OnPropertyChanged(nameof(IsFinishedVisibility));
-                OnPropertyChanged(nameof(ProgressPercent));
-                OnPropertyChanged(nameof(ProgressIndeterminate));
+                RaiseOutcome();
             }
         }
     }
@@ -113,18 +103,18 @@ public sealed class AgentRunViewModel : INotifyPropertyChanged
     public string? TerminationLabel
     {
         get => _terminationLabel;
-        set { if (Set(ref _terminationLabel, value)) OnPropertyChanged(nameof(IsFinishedVisibility)); }
+        set { if (Set(ref _terminationLabel, value)) RaiseOutcome(); }
     }
 
-    /// <summary>success | fail | stopped.</summary>
+    /// <summary>done | review | fail.</summary>
     private string? _terminationKind;
-    public string? TerminationKind { get => _terminationKind; set => Set(ref _terminationKind, value); }
+    public string? TerminationKind { get => _terminationKind; set { if (Set(ref _terminationKind, value)) RaiseOutcome(); } }
 
-    /// <summary>Steps completed. Backs the progress bar.</summary>
+    /// <summary>Steps completed so far.</summary>
     public int StepsCompleted
     {
         get => _stepsCompleted;
-        set { if (Set(ref _stepsCompleted, value)) { OnPropertyChanged(nameof(ProgressPercent)); OnPropertyChanged(nameof(ProgressIndeterminate)); } }
+        set { if (Set(ref _stepsCompleted, value)) OnPropertyChanged(nameof(SummaryLine)); }
     }
 
     /// <summary>
@@ -143,23 +133,82 @@ public sealed class AgentRunViewModel : INotifyPropertyChanged
         set { if (Set(ref _finalDurationMs, value)) OnPropertyChanged(nameof(ElapsedLabel)); }
     }
 
-    /// <summary>
-    /// When the run is still going the agent doesn't know the total,
-    /// so the bar shows an indeterminate shimmer (Windows-accent style).
-    /// Determinate value kicks in only when the run is finished —
-    /// ProgressPercent then equals 100 (success) or lastValue/total (fail).
-    /// </summary>
-    public bool ProgressIndeterminate => !IsFinished;
-    public double ProgressPercent => IsFinished && StepsCompleted > 0 ? 100 : 0;
-
-    /// <summary>Counter strip — built from the run history.</summary>
+    /// <summary>How many of each kind of action the run took.</summary>
     public ObservableCollection<CounterRow> Counters { get; } = new();
-    public Visibility CountersVisibility => Counters.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
-    /// <summary>Show the termination card only once the run is finished.</summary>
-    public Visibility IsFinishedVisibility =>
-        IsFinished && !string.IsNullOrEmpty(_terminationLabel)
-            ? Visibility.Visible : Visibility.Collapsed;
+    // ---- What the run card shows ----
+
+    public bool IsRunning => !IsFinished;
+
+    public Visibility OutcomeVisibility => IsFinished ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>The user ended it, which is not a failure to alarm them with.</summary>
+    private bool StoppedByUser => _terminationLabel?.StartsWith("Stopped.", StringComparison.Ordinal) == true;
+
+    public string OutcomeGlyph => StoppedByUser ? "\uE71A" : _terminationKind switch
+    {
+        "fail"   => "\uE711",
+        "review" => "\uE7BA",
+        _        => "\uE73E",
+    };
+
+    public Brush OutcomeBrush => StoppedByUser ? RunBrush.Secondary : _terminationKind switch
+    {
+        "fail"   => RunBrush.Danger,
+        "review" => RunBrush.Warning,
+        _        => RunBrush.Success,
+    };
+
+    public Brush OutcomeBackground => StoppedByUser ? RunBrush.Subtle : _terminationKind switch
+    {
+        "fail"   => RunBrush.DangerSoft,
+        "review" => RunBrush.WarningSoft,
+        _        => RunBrush.SuccessSoft,
+    };
+
+    /// <summary>"5 steps · 2 clicks, 1 key press".</summary>
+    public string SummaryLine
+    {
+        get
+        {
+            if (StepsCompleted == 0) return IsRunning ? "Getting started" : "No steps taken";
+            var steps = StepsCompleted == 1 ? "1 step" : $"{StepsCompleted} steps";
+            var actions = string.Join(", ", Counters.Where(c => c.Count > 0).Select(c => c.Phrase));
+            return actions.Length == 0 ? steps : $"{steps} · {actions}";
+        }
+    }
+
+    // The badge, the title and the summary line already say these.
+    private static readonly Regex AlreadySaid = new(
+        @"^(?:(?:done in \d+ steps?|Stopped\.)(?:\s*\n\s*|\s*$)|needs review: )",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>What the run found, or why it ended.</summary>
+    public string OutcomeText
+    {
+        get
+        {
+            if (!IsFinished || string.IsNullOrWhiteSpace(_terminationLabel)) return string.Empty;
+            var text = AlreadySaid.Replace(_terminationLabel.Trim(), string.Empty, 1);
+            return text.Length == 0 ? text : char.ToUpperInvariant(text[0]) + text[1..];
+        }
+    }
+
+    public Visibility OutcomeTextVisibility => OutcomeText.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+    public Visibility StepsVisibility => Phases.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+    private void RaiseOutcome()
+    {
+        OnPropertyChanged(nameof(IsRunning));
+        OnPropertyChanged(nameof(OutcomeVisibility));
+        OnPropertyChanged(nameof(OutcomeGlyph));
+        OnPropertyChanged(nameof(OutcomeBrush));
+        OnPropertyChanged(nameof(OutcomeBackground));
+        OnPropertyChanged(nameof(SummaryLine));
+        OnPropertyChanged(nameof(OutcomeText));
+        OnPropertyChanged(nameof(OutcomeTextVisibility));
+    }
 
     public event PropertyChangedEventHandler? PropertyChanged;
     private bool Set<T>(ref T field, T value, [CallerMemberName] string? name = null)
@@ -177,10 +226,12 @@ public sealed class AgentRunViewModel : INotifyPropertyChanged
 
     public void AddPhase(PhaseRecord phase) => Mutate(vm =>
     {
+        if (vm.Phases.LastOrDefault() is { } previous) previous.HasNext = true;
         vm.Phases.Add(phase);
+        vm.UpdateCounters();
         vm.StepsCompleted = vm.Phases.Count;
         vm.StatusText = phase.Title;
-        UpdateCounters();
+        OnPropertyChanged(nameof(StepsVisibility));
     });
 
     /// <summary>Mark the most recent running phase with a final status + duration.</summary>
@@ -204,54 +255,11 @@ public sealed class AgentRunViewModel : INotifyPropertyChanged
         // the ObservableCollection so bindings see inserts/clears.
         var grouped = Phases.Where(p => p.Counter != null)
             .GroupBy(p => p.Counter!.Value)
-            .Select(g => new CounterRow
-            {
-                Kind  = g.Key,
-                Glyph = CounterGlyph(g.Key),
-                Label = CounterLabel(g.Key),
-                Count = g.Count(),
-            });
+            .Select(g => new CounterRow { Kind = g.Key, Count = g.Count() });
         Counters.Clear();
         foreach (var c in grouped) Counters.Add(c);
+        OnPropertyChanged(nameof(SummaryLine));
     }
-
-    public static string CounterGlyph(PhaseKind kind) => kind switch
-    {
-        PhaseKind.Click       => "\uE8C2", // mouse pointer
-        PhaseKind.RightClick  => "\uE72B",
-        PhaseKind.DoubleClick => "\uE8C2",
-        PhaseKind.Type        => "\uE932", // pencil
-        PhaseKind.Key         => "\uE765",
-        PhaseKind.Scroll      => "\uE76C",
-        PhaseKind.Wait        => "\uE916",
-        PhaseKind.MoveMouse   => "\uE8C2",
-        PhaseKind.LaunchApp   => "\uE8A7",
-        PhaseKind.FocusApp    => "\uE8A7",
-        PhaseKind.CloseApp    => "\uE8A7",
-        PhaseKind.RunPowerShell => "\uE756",
-        PhaseKind.ListProcesses => "\uE8FD",
-        PhaseKind.KillProcess => "\uE74D",
-        _ => "\uE91F",
-    };
-
-    public static string CounterLabel(PhaseKind kind) => kind switch
-    {
-        PhaseKind.Click       => "click",
-        PhaseKind.RightClick  => "right-click",
-        PhaseKind.DoubleClick => "double-click",
-        PhaseKind.Type        => "chars",
-        PhaseKind.Key         => "key",
-        PhaseKind.Scroll      => "scroll",
-        PhaseKind.Wait        => "wait",
-        PhaseKind.MoveMouse   => "move",
-        PhaseKind.LaunchApp   => "launch",
-        PhaseKind.FocusApp    => "focus",
-        PhaseKind.CloseApp    => "close",
-        PhaseKind.RunPowerShell => "shell",
-        PhaseKind.ListProcesses => "list",
-        PhaseKind.KillProcess => "kill",
-        _ => "step",
-    };
 
     private static string FormatElapsed(TimeSpan t)
     {
@@ -273,7 +281,6 @@ public sealed class AgentRunViewModel : INotifyPropertyChanged
     {
         HeaderTitle    = _headerTitle,
         StatusText     = _statusText,
-        EvidenceSummary = _evidenceSummary,
         IsFinished     = _isFinished,
         TerminationLabel = _terminationLabel,
         TerminationKind  = _terminationKind,
@@ -303,11 +310,9 @@ public sealed class AgentRunViewModel : INotifyPropertyChanged
     /// The rebuilt VM is "frozen": IsFinished is true, the tick timer
     /// is created but immediately stopped (no clock drift), and
     /// FinalDurationMs is set so the ElapsedLabel renders the
-    /// original duration rather than "now - StartedAt". The Kind
-    /// enum stored on each counter is run through the same
-    /// CounterGlyph / CounterLabel helpers used at runtime, so a
-    /// future glyph-mapping change automatically applies to old
-    /// snapshots.
+    /// original duration rather than "now - StartedAt". Icons and
+    /// wording come from each stored Kind, so a later change to them
+    /// also applies to old snapshots.
     /// </summary>
     public static AgentRunViewModel FromSnapshot(AgentRunSnapshot snap, Action<Action> marshal)
     {
@@ -315,9 +320,6 @@ public sealed class AgentRunViewModel : INotifyPropertyChanged
         {
             HeaderTitle      = snap.HeaderTitle,
             StatusText       = snap.StatusText,
-            EvidenceSummary  = string.IsNullOrWhiteSpace(snap.EvidenceSummary)
-                ? "Direct desktop control · screenshots stay bounded"
-                : snap.EvidenceSummary,
             IsFinished       = snap.IsFinished,
             TerminationLabel = snap.TerminationLabel,
             TerminationKind  = snap.TerminationKind,
@@ -357,6 +359,7 @@ public sealed class AgentRunViewModel : INotifyPropertyChanged
                 Subtitle  = ps.Subtitle,
                 StartedAt = ps.StartedAt,
                 FinishedAt = ps.FinishedAt,
+                HasNext    = vm.Phases.Count < snap.Phases.Count - 1,
             });
         }
         foreach (var cs in snap.Counters)
@@ -364,8 +367,6 @@ public sealed class AgentRunViewModel : INotifyPropertyChanged
             vm.Counters.Add(new CounterRow
             {
                 Kind  = cs.Kind,
-                Glyph = CounterGlyph(cs.Kind),
-                Label = CounterLabel(cs.Kind),
                 Count = cs.Count,
             });
         }
@@ -377,7 +378,6 @@ public sealed class PhaseRecord : INotifyPropertyChanged
 {
     public int Index { get; init; }
     public PhaseKind Kind { get; init; }
-    public string IconGlyph { get; init; } = "\uE91F";
 
     /// <summary>Counter segment — null = don't show in counter strip.</summary>
     public PhaseKind? Counter { get; init; }
@@ -386,7 +386,7 @@ public sealed class PhaseRecord : INotifyPropertyChanged
     public PhaseStatus Status
     {
         get => _status;
-        set { if (Set(ref _status, value)) { OnPropertyChanged(nameof(StatusBrush)); OnPropertyChanged(nameof(IsDone)); OnPropertyChanged(nameof(IsFailed)); OnPropertyChanged(nameof(IsRunning)); } }
+        set { if (Set(ref _status, value)) { OnPropertyChanged(nameof(NodeGlyph)); OnPropertyChanged(nameof(NodeBrush)); OnPropertyChanged(nameof(NodeBackground)); } }
     }
 
     /// <summary>Short title — "Click · Start button" / "Press · Enter".</summary>
@@ -394,10 +394,6 @@ public sealed class PhaseRecord : INotifyPropertyChanged
 
     /// <summary>Subtitle — coordinate / extra detail; can be null.</summary>
     public string? Subtitle { get; init; }
-
-    /// <summary>XAML binding hook — collapse the subtitle row when there's no detail to show.</summary>
-    public Microsoft.UI.Xaml.Visibility HasSubtitle =>
-        string.IsNullOrEmpty(Subtitle) ? Microsoft.UI.Xaml.Visibility.Collapsed : Microsoft.UI.Xaml.Visibility.Visible;
 
     /// <summary>Live duration — updates while running so the user sees the step working.</summary>
     private DateTimeOffset _startedAt = DateTimeOffset.UtcNow;
@@ -426,27 +422,75 @@ public sealed class PhaseRecord : INotifyPropertyChanged
         {
             var end = FinishedAt ?? DateTimeOffset.UtcNow;
             var t = (long)(end - _startedAt).TotalMilliseconds;
-            // No glyph for sub-50 ms phases — fast keypresses / click-dispatch
-            // are common and an em-dash made the right edge look like a
-            // separator column. We just leave it empty instead.
+            // A step this quick has no time worth reading.
             if (t < 50) return "";
-            if (t < 1000) return $"{t}ms";
-            return $"{t / 1000.0:F1}s";
+            return t < 60_000 ? $"{t / 1000.0:F1}s" : $"{t / 60_000}m {t % 60_000 / 1000}s";
         }
     }
 
-    public bool IsRunning => Status == PhaseStatus.Running;
-    public bool IsDone    => Status == PhaseStatus.Done;
-    public bool IsFailed  => Status == PhaseStatus.Failed;
+    // ---- What the step's row shows ----
 
-    /// <summary>Brush key resolved by the DataTemplate binding.</summary>
-    public string StatusBrush => Status switch
+    // A target's name says where the click went; its coordinates only repeat it.
+    private static readonly Regex NamedTarget = new(@"^""(.+)"" · at \(\d+,\s*\d+\)$", RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex Gaps = new(@"\s+", RegexOptions.Compiled);
+
+    public string Detail
     {
-        PhaseStatus.Done    => "AccentBrush",
-        PhaseStatus.Failed  => "DangerBrush",
-        PhaseStatus.Running => "AccentBrush",
-        _                   => "SoftStrokeBrush",
+        get
+        {
+            if (string.IsNullOrWhiteSpace(Subtitle)) return string.Empty;
+            var detail = Gaps.Replace(NamedTarget.Replace(Subtitle.Trim(), "$1"), " ");
+            // "PowerShell" in bold, then "PowerShell: Get-Date", reads as a stutter.
+            return Title.Length > 0 && detail.StartsWith(Title + ":", StringComparison.OrdinalIgnoreCase)
+                ? detail[(Title.Length + 1)..].TrimStart()
+                : detail;
+        }
+    }
+
+    /// <summary>The whole text, for a row that shows only its first three lines.</summary>
+    public string? DetailTip => Detail.Length > 160 ? Subtitle : null;
+
+    public string NodeGlyph => Status == PhaseStatus.Failed ? "\uE711" : Kind switch
+    {
+        PhaseKind.Click or PhaseKind.RightClick or PhaseKind.DoubleClick or PhaseKind.MoveMouse => "\uE8B0",
+        PhaseKind.Type          => "\uE8AC",
+        PhaseKind.Key           => "\uE765",
+        PhaseKind.Scroll        => "\uE8CB",
+        PhaseKind.Wait          => "\uE916",
+        PhaseKind.Screenshot    => "\uE7F4",
+        PhaseKind.LaunchApp     => "\uE8A7",
+        PhaseKind.FocusApp      => "\uE737",
+        PhaseKind.CloseApp or PhaseKind.KillProcess => "\uECE4",
+        PhaseKind.Fail          => "\uE711",
+        PhaseKind.RunPowerShell => "\uE756",
+        PhaseKind.ListProcesses => "\uE8FD",
+        PhaseKind.Done          => "\uE73E",
+        _ => Title == "Read" ? "\uE8A5" : "\uE712",
     };
+
+    public Brush NodeBrush => Status switch
+    {
+        PhaseStatus.Failed  => RunBrush.Danger,
+        PhaseStatus.Running => RunBrush.Accent,
+        _                   => RunBrush.Secondary,
+    };
+
+    public Brush NodeBackground => Status switch
+    {
+        PhaseStatus.Failed  => RunBrush.DangerSoft,
+        PhaseStatus.Running => RunBrush.AccentSoft,
+        _                   => RunBrush.Subtle,
+    };
+
+    private bool _hasNext;
+    /// <summary>Another step follows, so a line joins this one to it.</summary>
+    public bool HasNext
+    {
+        get => _hasNext;
+        set { if (Set(ref _hasNext, value)) OnPropertyChanged(nameof(ConnectorVisibility)); }
+    }
+
+    public Visibility ConnectorVisibility => _hasNext ? Visibility.Visible : Visibility.Collapsed;
 
     public event PropertyChangedEventHandler? PropertyChanged;
     private bool Set<T>(ref T f, T v, [CallerMemberName] string? n = null) { if (Equals(f, v)) return false; f = v; OnPropertyChanged(n); return true; }
@@ -459,13 +503,48 @@ public sealed class CounterRow
     /// <summary>The kind this counter aggregates. Needed for snapshot round-trip.</summary>
     public PhaseKind Kind { get; init; }
 
-    /// <summary>Segoe Fluent glyph for the counter pill.</summary>
-    public string Glyph { get; init; } = "\uE91F";
-
-    /// <summary>Short label for the counter pill ("click" / "key" / "wait" / …).</summary>
-    public string Label { get; init; } = "";
-
     public int Count { get; init; }
+
+    /// <summary>"2 clicks" / "1 key press".</summary>
+    public string Phrase => Kind switch
+    {
+        PhaseKind.Click or PhaseKind.RightClick or PhaseKind.DoubleClick => Counted("click"),
+        PhaseKind.Type          => Counted("text entry", "text entries"),
+        PhaseKind.Key           => Counted("key press", "key presses"),
+        PhaseKind.Scroll        => Counted("scroll"),
+        PhaseKind.Wait          => Counted("wait"),
+        PhaseKind.MoveMouse     => Counted("mouse move"),
+        PhaseKind.LaunchApp     => Counted("app opened", "apps opened"),
+        PhaseKind.FocusApp      => Counted("window switch", "window switches"),
+        PhaseKind.CloseApp      => Counted("window closed", "windows closed"),
+        PhaseKind.RunPowerShell => Counted("command"),
+        PhaseKind.ListProcesses => Counted("process check"),
+        PhaseKind.KillProcess   => Counted("process ended", "processes ended"),
+        _                       => Counted("other action"),
+    };
+
+    private string Counted(string one, string? many = null) => Count == 1 ? $"1 {one}" : $"{Count} {many ?? one + "s"}";
+}
+
+/// <summary>
+/// The window's own brushes, by role. The same instances the page uses, so a
+/// change of theme or accent reaches rows that are already on screen.
+/// </summary>
+internal static class RunBrush
+{
+    public static Brush Accent      => Get("AccentBrush", 0x1B, 0x62, 0xEA);
+    public static Brush AccentSoft  => Get("AccentSoftBrush", 0xE9, 0xF1, 0xFF);
+    public static Brush Secondary   => Get("SecondaryTextBrush", 0x4F, 0x57, 0x64);
+    public static Brush Subtle      => Get("SubtleSurfaceBrush", 0xF2, 0xF4, 0xF8);
+    public static Brush Success     => Get("SuccessBrush", 0x1E, 0x8A, 0x4C);
+    public static Brush SuccessSoft => Get("SuccessSoftBrush", 0xDD, 0xF4, 0xE6);
+    public static Brush Warning     => Get("WarningBrush", 0x8F, 0x56, 0x00);
+    public static Brush WarningSoft => Get("WarningSoftBrush", 0xFF, 0xF3, 0xD9);
+    public static Brush Danger      => Get("DangerBrush", 0xC6, 0x2F, 0x36);
+    public static Brush DangerSoft  => Get("DangerSoftBrush", 0xFD, 0xEB, 0xEC);
+
+    private static Brush Get(string key, byte r, byte g, byte b) =>
+        BrushResolver.GetOrDefault(key, Color.FromArgb(0xFF, r, g, b));
 }
 
 public enum PhaseKind

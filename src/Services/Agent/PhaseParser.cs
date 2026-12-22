@@ -25,16 +25,11 @@ public static class PhaseParser
     {
         var desc = result.Description ?? "(no description)";
         var (kind, title, subtitle) = Classify(desc);
-        // Counter glyph: prefer the counter-bucket glyph (the one shown in
-        // the pill) but fall back to the kind itself.
-        var counter = ForCounter(kind) ?? kind;
-        var glyph = AgentRunViewModel.CounterGlyph(counter);
         return new PhaseRecord
         {
             Index = step,
             Kind = kind,
             Counter = ForCounter(kind),
-            IconGlyph = glyph,
             Title = title,
             Subtitle = subtitle,
             StartedAt = DateTimeOffset.UtcNow,
@@ -143,7 +138,7 @@ public static class PhaseParser
             || d.StartsWith("this window exposes no readable text", StringComparison.OrdinalIgnoreCase))
             return (PhaseKind.Other, "Read", d);
 
-        if (d.StartsWith("pwsh ", StringComparison.OrdinalIgnoreCase))
+        if (d.StartsWith(ShellDialect.ResultPrefix + " ", StringComparison.OrdinalIgnoreCase))
             return (PhaseKind.RunPowerShell, "Shell", d);
 
         if (d.StartsWith("screen settled", StringComparison.OrdinalIgnoreCase))

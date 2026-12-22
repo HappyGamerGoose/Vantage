@@ -13,7 +13,14 @@
 // the way of any click aimed under it. Both are plain Win32 windows on their
 // own thread, so a busy UI thread never freezes them, and they never take
 // focus from the app the run is working in.
+//
+// Each is a picture with its own transparency, handed to Windows whole, so
+// round edges stay smooth over whatever is behind them.
 
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using Vantage.Services.Agent;
 
@@ -28,7 +35,10 @@ internal static class AgentOverlay
         Hold,
     }
 
-    private const int RingVisibleMs = 1400;
+    // The ring holds, then fades: 1.4 seconds in all.
+    private const int RingHoldMs = 1100;
+    private const int RingFadeStepMs = 30;
+    private const int RingFadeSteps = 10;
     private const int Margin = 12;
 
     private const uint WS_POPUP = 0x80000000;
@@ -37,7 +47,7 @@ internal static class AgentOverlay
     private const uint WS_EX_TOOLWINDOW = 0x00000080;
     private const uint WS_EX_LAYERED = 0x00080000;
     private const uint WS_EX_NOACTIVATE = 0x08000000;
-    private const uint LWA_ALPHA = 0x2;
+    private const uint ULW_ALPHA = 0x2;
     private const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_SHOWWINDOW = 0x0040;
@@ -45,7 +55,6 @@ internal static class AgentOverlay
     private const uint SWP_NOSIZE = 0x0001;
     private const uint SWP_NOMOVE = 0x0002;
     private const int WM_DESTROY = 0x0002;
-    private const int WM_PAINT = 0x000F;
     private const int WM_QUIT = 0x0012;
     private const int WM_SETCURSOR = 0x0020;
     private const int WM_MOUSEACTIVATE = 0x0021;
@@ -56,23 +65,18 @@ internal static class AgentOverlay
     private const int MA_NOACTIVATE = 3;
     private const int IDC_ARROW = 32512;
     private const int IDC_HAND = 32649;
-    private const int DT_CENTER = 0x1;
-    private const int DT_VCENTER = 0x4;
-    private const int DT_SINGLELINE = 0x20;
-    private const int DT_NOPREFIX = 0x800;
-    private const int DT_END_ELLIPSIS = 0x8000;
-    private const int TRANSPARENT = 1;
-    private const int RGN_DIFF = 4;
-    private const int NULL_PEN = 8;
-    private const int RingTimer = 1;
+    private const int RingHoldTimer = 1;
+    private const int RingFadeTimer = 2;
 
-    // Colours are 0x00BBGGRR.
-    private const uint Background = 0x00242424;
-    private const uint ButtonFill = 0x00404040;
-    private const uint TextColor = 0x00F2F2F2;
-    private const uint Blue = 0x00F6823B;
-    private const uint Amber = 0x000B9EF5;
-    private const uint Red = 0x004444EF;
+    private static readonly Color Surface = Color.FromArgb(0xFA, 0x1A, 0x1D, 0x24);
+    private static readonly Color HoldSurface = Color.FromArgb(0xFA, 0x33, 0x17, 0x1B);
+    private static readonly Color Edge = Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF);
+    private static readonly Color ButtonFill = Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF);
+    private static readonly Color TextColor = Color.FromArgb(0xFF, 0xF3, 0xF5, 0xF8);
+    private static readonly Color QuietText = Color.FromArgb(0xFF, 0xA2, 0xA9, 0xB6);
+    private static readonly Color Blue = Color.FromArgb(0xFF, 0x5C, 0x9F, 0xFF);
+    private static readonly Color Amber = Color.FromArgb(0xFF, 0xF5, 0xB5, 0x3D);
+    private static readonly Color Red = Color.FromArgb(0xFF, 0xFF, 0x6B, 0x70);
 
     private delegate IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
 
@@ -121,15 +125,19 @@ internal static class AgentOverlay
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct PAINTSTRUCT
+    private struct SIZE
     {
-        public IntPtr hdc;
-        public int fErase;
-        public RECT rcPaint;
-        public int fRestore;
-        public int fIncUpdate;
-        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
-        public byte[] rgbReserved;
+        public int Width;
+        public int Height;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct BLENDFUNCTION
+    {
+        public byte BlendOp;
+        public byte BlendFlags;
+        public byte SourceConstantAlpha;
+        public byte AlphaFormat;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -150,22 +158,20 @@ internal static class AgentOverlay
 
     [DllImport("user32.dll")] private static extern IntPtr DefWindowProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
-    [DllImport("user32.dll")] private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint key, byte alpha, uint flags);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr screen, ref POINT position, ref SIZE size,
+        IntPtr source, ref POINT sourcePosition, uint key, ref BLENDFUNCTION blend, uint flags);
+    [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
     [DllImport("user32.dll")] private static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
-    [DllImport("user32.dll")] private static extern int SetWindowRgn(IntPtr hwnd, IntPtr region, bool redraw);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
-    [DllImport("user32.dll")] private static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool PostThreadMessage(uint threadId, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern int GetMessage(out MSG msg, IntPtr hwnd, uint min, uint max);
     [DllImport("user32.dll")] private static extern bool TranslateMessage(ref MSG msg);
     [DllImport("user32.dll")] private static extern IntPtr DispatchMessage(ref MSG msg);
-    [DllImport("user32.dll")] private static extern IntPtr BeginPaint(IntPtr hwnd, out PAINTSTRUCT ps);
-    [DllImport("user32.dll")] private static extern bool EndPaint(IntPtr hwnd, ref PAINTSTRUCT ps);
-    [DllImport("user32.dll")] private static extern int FillRect(IntPtr hdc, ref RECT rect, IntPtr brush);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int DrawText(IntPtr hdc, string text, int count, ref RECT rect, int format);
     [DllImport("user32.dll")] private static extern IntPtr SetTimer(IntPtr hwnd, IntPtr id, uint ms, IntPtr proc);
     [DllImport("user32.dll")] private static extern bool KillTimer(IntPtr hwnd, IntPtr id);
     [DllImport("user32.dll")] private static extern IntPtr LoadCursor(IntPtr instance, IntPtr name);
@@ -175,21 +181,10 @@ internal static class AgentOverlay
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(POINT point, uint flags);
     [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
     [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
-    [DllImport("gdi32.dll")] private static extern IntPtr CreateSolidBrush(uint color);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr dc);
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
     [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
-    [DllImport("gdi32.dll")] private static extern IntPtr GetStockObject(int obj);
-    [DllImport("gdi32.dll")] private static extern bool Ellipse(IntPtr hdc, int left, int top, int right, int bottom);
-    [DllImport("gdi32.dll")] private static extern bool RoundRect(IntPtr hdc, int left, int top, int right, int bottom, int width, int height);
-    [DllImport("gdi32.dll")] private static extern int SetBkMode(IntPtr hdc, int mode);
-    [DllImport("gdi32.dll")] private static extern uint SetTextColor(IntPtr hdc, uint color);
-    [DllImport("gdi32.dll")] private static extern IntPtr CreateRoundRectRgn(int left, int top, int right, int bottom, int width, int height);
-    [DllImport("gdi32.dll")] private static extern IntPtr CreateEllipticRgn(int left, int top, int right, int bottom);
-    [DllImport("gdi32.dll")] private static extern int CombineRgn(IntPtr dest, IntPtr src1, IntPtr src2, int mode);
-    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr CreateFont(int height, int width, int escapement, int orientation, int weight,
-        uint italic, uint underline, uint strikeOut, uint charSet, uint outPrecision, uint clipPrecision,
-        uint quality, uint pitchAndFamily, string face);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string? name);
 
@@ -213,10 +208,13 @@ internal static class AgentOverlay
     private static int _ringY;
 
     // Touched only on the overlay thread.
-    private static IntPtr _font;
-    private static IntPtr _boldFont;
+    private static Font? _font;
+    private static Font? _boldFont;
+    private static Font? _smallFont;
     private static double _scale = 1;
     private static RECT _button;
+    private static int _ringFade;
+    private static bool _drawFailureLogged;
 
     /// <summary>True while the bar is on screen.</summary>
     public static bool Shown => _bar != IntPtr.Zero && IsWindowVisible(_bar);
@@ -297,7 +295,8 @@ internal static class AgentOverlay
         lock (Gate) _atBottom = !_atBottom;
         // Called from the run's thread: SetWindowPos waits for the overlay thread
         // to move the window, so the bar is gone before the click is sent.
-        PlaceBar(bar);
+        var (x, y) = BarSpot(rect.Right - rect.Left, rect.Bottom - rect.Top);
+        SetWindowPos(bar, HwndTopmost, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW);
     }
 
     private static void Post(int message)
@@ -338,9 +337,7 @@ internal static class AgentOverlay
                 _ring = IntPtr.Zero;
                 if (bar != IntPtr.Zero) DestroyWindow(bar);
                 if (ring != IntPtr.Zero) DestroyWindow(ring);
-                if (_font != IntPtr.Zero) DeleteObject(_font);
-                if (_boldFont != IntPtr.Zero) DeleteObject(_boldFont);
-                _font = _boldFont = IntPtr.Zero;
+                DropFonts();
                 ready.Set();
             }
         })
@@ -382,7 +379,6 @@ internal static class AgentOverlay
                 cbSize = (uint)Marshal.SizeOf<WNDCLASSEX>(),
                 lpfnWndProc = RingProc,
                 hInstance = instance,
-                hbrBackground = CreateSolidBrush(Blue),
                 lpszClassName = "VantageAgentRing",
             };
             if (RegisterClassEx(ref bar) == 0 || RegisterClassEx(ref ring) == 0)
@@ -413,8 +409,6 @@ internal static class AgentOverlay
             DestroyWindow(ringWindow);
             return false;
         }
-        SetLayeredWindowAttributes(barWindow, 0, 255, LWA_ALPHA);
-        SetLayeredWindowAttributes(ringWindow, 0, 220, LWA_ALPHA);
         _bar = barWindow;
         _ring = ringWindow;
         return true;
@@ -431,41 +425,190 @@ internal static class AgentOverlay
 
     private static int Scaled(double value) => (int)Math.Round(value * _scale);
 
-    private static void PlaceBar(IntPtr bar)
+    /// <summary>Where a bar of this size goes: centred, at the edge in use.</summary>
+    private static (int X, int Y) BarSpot(int width, int height)
     {
         var (work, scale) = PrimaryWorkArea();
         bool atBottom;
         lock (Gate) atBottom = _atBottom;
-        var width = Math.Min((int)Math.Round(680 * scale), work.Right - work.Left - (int)Math.Round(40 * scale));
-        var height = (int)Math.Round(40 * scale);
-        var x = work.Left + (work.Right - work.Left - width) / 2;
-        var y = atBottom ? work.Bottom - height - (int)Math.Round(Margin * scale) : work.Top + (int)Math.Round(Margin * scale);
-        SetWindowPos(bar, HwndTopmost, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        var margin = (int)Math.Round(Margin * scale);
+        return (work.Left + (work.Right - work.Left - width) / 2,
+            atBottom ? work.Bottom - height - margin : work.Top + margin);
     }
 
+    private static void DropFonts()
+    {
+        _font?.Dispose();
+        _boldFont?.Dispose();
+        _smallFont?.Dispose();
+        _font = _boldFont = _smallFont = null;
+    }
+
+    /// <summary>
+    /// Draws the bar and puts it on screen. If that fails the bar is hidden, so
+    /// Shown never claims that a countdown is visible when it is not.
+    /// </summary>
     private static void Refresh(IntPtr bar)
     {
-        var (_, scale) = PrimaryWorkArea();
-        if (_font == IntPtr.Zero || Math.Abs(scale - _scale) > 0.01)
+        try
         {
-            _scale = scale;
-            if (_font != IntPtr.Zero) DeleteObject(_font);
-            if (_boldFont != IntPtr.Zero) DeleteObject(_boldFont);
-            _font = CreateFont(-Scaled(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI");
-            _boldFont = CreateFont(-Scaled(14), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI");
+            var (work, scale) = PrimaryWorkArea();
+            if (_font is null || Math.Abs(scale - _scale) > 0.01)
+            {
+                DropFonts();
+                _scale = scale;
+                _font = new Font("Segoe UI", Scaled(14), FontStyle.Regular, GraphicsUnit.Pixel);
+                _boldFont = new Font("Segoe UI Semibold", Scaled(14), FontStyle.Regular, GraphicsUnit.Pixel);
+                _smallFont = new Font("Segoe UI", Scaled(12), FontStyle.Regular, GraphicsUnit.Pixel);
+            }
+            using var picture = DrawBar(work.Right - work.Left - Scaled(40));
+            var (x, y) = BarSpot(picture.Width, picture.Height);
+            if (Present(bar, picture, x, y, 255))
+            {
+                SetWindowPos(bar, HwndTopmost, x, y, picture.Width, picture.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                return;
+            }
+            LogDrawFailure($"error={Marshal.GetLastWin32Error()}");
         }
-        PlaceBar(bar);
-        if (GetWindowRect(bar, out var rect))
+        catch (Exception ex)
         {
-            var width = rect.Right - rect.Left;
-            var height = rect.Bottom - rect.Top;
-            // The window owns the region once it is set.
-            SetWindowRgn(bar, CreateRoundRectRgn(0, 0, width + 1, height + 1, Scaled(14), Scaled(14)), true);
-            var buttonWidth = Scaled(96);
-            var inset = Scaled(6);
-            _button = new RECT { Left = width - buttonWidth - inset, Top = inset, Right = width - inset, Bottom = height - inset };
+            // Thrown past here it would cross into Windows and end the process.
+            LogDrawFailure(ex.Message);
         }
-        InvalidateRect(bar, IntPtr.Zero, true);
+        Hide(bar);
+    }
+
+    private static void LogDrawFailure(string detail)
+    {
+        if (_drawFailureLogged) return;
+        _drawFailureLogged = true;
+        CommonUtils.LogDiagnostic("overlay-draw-failed", detail);
+    }
+
+    private static void Hide(IntPtr hwnd) =>
+        SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW);
+
+    private static Bitmap DrawBar(int widest)
+    {
+        string text;
+        Tone tone;
+        lock (Gate)
+        {
+            text = _text;
+            tone = _tone;
+        }
+
+        using var format = new StringFormat(StringFormat.GenericTypographic)
+        {
+            LineAlignment = StringAlignment.Center,
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces,
+        };
+        const string name = "Vantage";
+        const string stopText = "Stop";
+        const string stopKey = "Esc";
+        float nameWidth, textWidth, stopWidth, keyWidth;
+        using (var scratch = new Bitmap(1, 1))
+        using (var ruler = Graphics.FromImage(scratch))
+        {
+            ruler.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            float Measure(string value, Font font) => ruler.MeasureString(value, font, PointF.Empty, format).Width;
+            // A pause or countdown needs all the room it can get.
+            nameWidth = tone == Tone.Working ? Measure(name, _boldFont!) + Scaled(10) : 0;
+            textWidth = Measure(text, _font!);
+            stopWidth = Measure(stopText, _boldFont!);
+            keyWidth = Measure(stopKey, _smallFont!);
+        }
+
+        var height = Scaled(42);
+        var inset = Scaled(5);
+        var textLeft = Scaled(34);
+        var buttonWidth = (int)Math.Ceiling(stopWidth + keyWidth) + Scaled(32);
+        // One width for most steps, so the bar does not jump about as they change.
+        var needed = textLeft + (int)Math.Ceiling(nameWidth + textWidth) + Scaled(16) + buttonWidth + inset;
+        var width = Math.Min(widest, Math.Clamp(needed, Scaled(460), Scaled(680)));
+        _button = new RECT { Left = width - buttonWidth - inset, Top = inset, Right = width - inset, Bottom = height - inset };
+
+        var picture = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using var graphics = Graphics.FromImage(picture);
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+
+        var accent = tone switch { Tone.Paused => Amber, Tone.Hold => Red, _ => Blue };
+        var line = Math.Max(1f, (float)_scale);
+        using (var shape = Rounded(line / 2, line / 2, width - line, height - line, Scaled(13)))
+        using (var fill = new SolidBrush(tone == Tone.Hold ? HoldSurface : Surface))
+        using (var edge = new Pen(tone == Tone.Working ? Edge : Color.FromArgb(0x90, accent), line))
+        {
+            graphics.FillPath(fill, shape);
+            graphics.DrawPath(edge, shape);
+        }
+
+        var middle = height / 2f;
+        var dotCentre = Scaled(19);
+        using (var halo = new SolidBrush(Color.FromArgb(0x38, accent)))
+        using (var dot = new SolidBrush(accent))
+        {
+            var (outer, inner) = (Scaled(7), Scaled(4));
+            graphics.FillEllipse(halo, dotCentre - outer, middle - outer, outer * 2, outer * 2);
+            graphics.FillEllipse(dot, dotCentre - inner, middle - inner, inner * 2, inner * 2);
+        }
+
+        using (var button = Rounded(_button.Left, _button.Top, buttonWidth, _button.Bottom - _button.Top, Scaled(9)))
+        using (var fill = new SolidBrush(ButtonFill))
+        {
+            graphics.FillPath(fill, button);
+        }
+
+        using var ink = new SolidBrush(TextColor);
+        using var quiet = new SolidBrush(QuietText);
+        var textRight = _button.Left - Scaled(12);
+        if (nameWidth > 0) graphics.DrawString(name, _boldFont!, ink, new RectangleF(textLeft, 0, nameWidth, height), format);
+        using (var said = new SolidBrush(tone == Tone.Working ? Color.FromArgb(0xFF, 0xD5, 0xDA, 0xE3) : TextColor))
+            graphics.DrawString(text, _font!, said, new RectangleF(textLeft + nameWidth, 0, Math.Max(1, textRight - textLeft - nameWidth), height), format);
+        var stopLeft = _button.Left + Scaled(12);
+        graphics.DrawString(stopText, _boldFont!, ink, new RectangleF(stopLeft, 0, stopWidth + 2, height), format);
+        graphics.DrawString(stopKey, _smallFont!, quiet, new RectangleF(stopLeft + stopWidth + Scaled(8), 0, keyWidth + 2, height), format);
+        return picture;
+    }
+
+    private static GraphicsPath Rounded(float x, float y, float width, float height, float radius)
+    {
+        var d = radius * 2;
+        var path = new GraphicsPath();
+        path.AddArc(x, y, d, d, 180, 90);
+        path.AddArc(x + width - d, y, d, d, 270, 90);
+        path.AddArc(x + width - d, y + height - d, d, d, 0, 90);
+        path.AddArc(x, y + height - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    /// <summary>Gives Windows the picture, with its transparency, as the window's whole content.</summary>
+    private static bool Present(IntPtr hwnd, Bitmap picture, int x, int y, byte alpha)
+    {
+        var screen = GetDC(IntPtr.Zero);
+        var memory = CreateCompatibleDC(screen);
+        var bitmap = IntPtr.Zero;
+        var previous = IntPtr.Zero;
+        try
+        {
+            bitmap = picture.GetHbitmap(Color.FromArgb(0));
+            previous = SelectObject(memory, bitmap);
+            var position = new POINT { X = x, Y = y };
+            var size = new SIZE { Width = picture.Width, Height = picture.Height };
+            var origin = new POINT();
+            var blend = new BLENDFUNCTION { SourceConstantAlpha = alpha, AlphaFormat = 1 };
+            return UpdateLayeredWindow(hwnd, screen, ref position, ref size, memory, ref origin, 0, ref blend, ULW_ALPHA);
+        }
+        finally
+        {
+            if (previous != IntPtr.Zero) SelectObject(memory, previous);
+            if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(IntPtr.Zero, screen);
+        }
     }
 
     private static IntPtr OnBarMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
@@ -474,9 +617,6 @@ internal static class AgentOverlay
         {
             case WM_APP_UPDATE:
                 Refresh(hwnd);
-                return IntPtr.Zero;
-            case WM_PAINT:
-                Paint(hwnd);
                 return IntPtr.Zero;
             case WM_MOUSEACTIVATE:
                 // A click on the bar must leave the app the run works in in front.
@@ -508,56 +648,42 @@ internal static class AgentOverlay
         return point.X >= _button.Left && point.X < _button.Right && point.Y >= _button.Top && point.Y < _button.Bottom;
     }
 
-    private static void Paint(IntPtr hwnd)
+    /// <summary>A blue ring with a light rim on both sides, so it shows on any colour.</summary>
+    private static void ShowRing(IntPtr hwnd, byte alpha)
     {
-        var dc = BeginPaint(hwnd, out var ps);
         try
         {
-            if (!GetWindowRect(hwnd, out var rect)) return;
-            var client = new RECT { Right = rect.Right - rect.Left, Bottom = rect.Bottom - rect.Top };
-            string text;
-            Tone tone;
+            int x, y;
             lock (Gate)
             {
-                text = _text;
-                tone = _tone;
+                x = _ringX;
+                y = _ringY;
             }
-
-            var background = CreateSolidBrush(Background);
-            FillRect(dc, ref client, background);
-            DeleteObject(background);
-
-            var nullPen = GetStockObject(NULL_PEN);
-            var oldPen = SelectObject(dc, nullPen);
-            var dot = CreateSolidBrush(tone switch { Tone.Paused => Amber, Tone.Hold => Red, _ => Blue });
-            var oldBrush = SelectObject(dc, dot);
-            var size = Scaled(10);
-            var dotLeft = Scaled(14);
-            var dotTop = (client.Bottom - size) / 2;
-            Ellipse(dc, dotLeft, dotTop, dotLeft + size, dotTop + size);
-            var button = CreateSolidBrush(ButtonFill);
-            SelectObject(dc, button);
-            RoundRect(dc, _button.Left, _button.Top, _button.Right, _button.Bottom, Scaled(10), Scaled(10));
-            SelectObject(dc, oldBrush);
-            SelectObject(dc, oldPen);
-            DeleteObject(dot);
-            DeleteObject(button);
-
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, TextColor);
-            var oldFont = SelectObject(dc, _boldFont);
-            var label = new RECT { Left = dotLeft + size + Scaled(10), Top = 0, Right = _button.Left - Scaled(10), Bottom = client.Bottom };
-            // A pause or countdown needs all the room it can get.
-            DrawText(dc, tone == Tone.Working ? "Vantage · " + text : text, -1, ref label, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-            SelectObject(dc, _font);
-            var stop = _button;
-            DrawText(dc, "Stop  (Esc)", -1, ref stop, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(dc, oldFont);
+            var size = Scaled(40);
+            using var picture = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+            using (var graphics = Graphics.FromImage(picture))
+            using (var rim = new Pen(Color.FromArgb(0xD0, 0xFF, 0xFF, 0xFF), (float)(6 * _scale)))
+            using (var ring = new Pen(Color.FromArgb(0xFF, 0x1B, 0x62, 0xEA), (float)(3.2 * _scale)))
+            {
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                var inset = (float)(4 * _scale);
+                graphics.DrawEllipse(rim, inset, inset, size - inset * 2, size - inset * 2);
+                graphics.DrawEllipse(ring, inset, inset, size - inset * 2, size - inset * 2);
+            }
+            var (left, top) = (x - size / 2, y - size / 2);
+            if (Present(hwnd, picture, left, top, alpha))
+            {
+                SetWindowPos(hwnd, HwndTopmost, left, top, size, size, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                return;
+            }
+            LogDrawFailure($"ring error={Marshal.GetLastWin32Error()}");
         }
-        finally
+        catch (Exception ex)
         {
-            EndPaint(hwnd, ref ps);
+            LogDrawFailure("ring " + ex.Message);
         }
+        Hide(hwnd);
     }
 
     private static IntPtr OnRingMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
@@ -565,28 +691,23 @@ internal static class AgentOverlay
         switch ((int)msg)
         {
             case WM_APP_RING:
-            {
-                int x, y;
-                lock (Gate)
-                {
-                    x = _ringX;
-                    y = _ringY;
-                }
-                var size = Scaled(34);
-                var thickness = Math.Max(3, Scaled(4));
-                var outer = CreateEllipticRgn(0, 0, size + 1, size + 1);
-                var inner = CreateEllipticRgn(thickness, thickness, size - thickness + 1, size - thickness + 1);
-                CombineRgn(outer, outer, inner, RGN_DIFF);
-                DeleteObject(inner);
-                SetWindowRgn(hwnd, outer, false);
-                SetWindowPos(hwnd, HwndTopmost, x - size / 2, y - size / 2, size, size, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                InvalidateRect(hwnd, IntPtr.Zero, true);
-                SetTimer(hwnd, new IntPtr(RingTimer), RingVisibleMs, IntPtr.Zero);
+                KillTimer(hwnd, new IntPtr(RingFadeTimer));
+                _ringFade = 0;
+                ShowRing(hwnd, 255);
+                SetTimer(hwnd, new IntPtr(RingHoldTimer), RingHoldMs, IntPtr.Zero);
                 return IntPtr.Zero;
-            }
+            case WM_TIMER when wParam == new IntPtr(RingHoldTimer):
+                KillTimer(hwnd, wParam);
+                SetTimer(hwnd, new IntPtr(RingFadeTimer), RingFadeStepMs, IntPtr.Zero);
+                return IntPtr.Zero;
             case WM_TIMER:
-                KillTimer(hwnd, new IntPtr(RingTimer));
-                SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW);
+                if (++_ringFade < RingFadeSteps)
+                {
+                    ShowRing(hwnd, (byte)(255 - 255 * _ringFade / RingFadeSteps));
+                    return IntPtr.Zero;
+                }
+                KillTimer(hwnd, wParam);
+                Hide(hwnd);
                 return IntPtr.Zero;
             case WM_MOUSEACTIVATE:
                 return new IntPtr(MA_NOACTIVATE);

@@ -25,12 +25,9 @@ internal sealed class FactLedger
 
     private static readonly Regex UrlOrPath = new(@"\S*(?:://|[\\/])\S*", RegexOptions.Compiled);
     private static readonly Regex Number = new(@"(?<![\w.])\d[\d,]*(?:\.\d+)?(?!\w)", RegexOptions.Compiled);
-    private static readonly Regex ShellWrite = new(
-        @"\b(?:Set-Content|Add-Content|Out-File|Set-Clipboard|WriteAllText|WriteAllLines|AppendAllText)\b|New-Item\b.*-Value\b|(?<![\d&])>{1,2}\s*[\w""'$\\.]",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex Year = new(@"^(19|20)\d\d$", RegexOptions.Compiled);
     private static readonly Regex BrowserSuffix = new(
-        @"(?:\s+and \d+ more pages?)?(?:\s+-\s+(?:Personal|Work|Profile \d+))?\s+-\s+(?:Microsoft Edge|Google Chrome|Mozilla Firefox)$",
+        @"(?:\s+and \d+ more pages?)?(?:\s+-\s+(?:Personal|Work|Profile \d+))?\s+[-–—]\s+(?:Microsoft Edge|Google Chrome|Mozilla Firefox(?: Private Browsing)?|Chromium|Brave|Vivaldi|Opera|LibreWolf)$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private sealed record ReadExcerpt(string Page, string Text);
@@ -144,9 +141,9 @@ internal sealed class FactLedger
                 // Telling the user a number is no safer than typing it.
                 if (action.GetString("answer") is { Length: > 0 } answer) yield return answer;
                 break;
-            case "run_powershell":
+            case ShellDialect.Action:
                 // Writing a file from the shell is typing by another route.
-                if (action.GetString("command") is { Length: > 0 } command && ShellWrite.IsMatch(command)) yield return command;
+                if (action.GetString("command") is { Length: > 0 } command && ShellDialect.WritesText.IsMatch(command)) yield return command;
                 break;
         }
     }
@@ -296,7 +293,7 @@ internal static class RequiredToolUse
         goal is not null && goal.Contains("calculator", StringComparison.OrdinalIgnoreCase);
 
     public static bool IsCalculatorWindow(string? title) =>
-        title is not null && title.Contains("calculator", StringComparison.OrdinalIgnoreCase);
+        title is not null && ShellDialect.IsCalculator(title);
 
     /// <summary>
     /// The sums the action types into Calculator, in order. Calculator shows only
@@ -334,42 +331,24 @@ internal static class RequiredToolUse
     public static bool HoldCalculatorSum(IReadOnlyList<string> sums, string? unread) =>
         sums.Count > 1 || (sums.Count == 1 && unread is not null && sums[0] != unread);
 
-    // "Use Notepad to save", "in Notepad, type": Notepad is the tool. "Close Notepad" alone is not.
-    private static readonly Regex NotepadAsTool = new(
-        @"\b(?:use|using|with|in|via|through)\s+(?:the\s+)?(?:windows\s+)?notepad\b|\bnotepad\s+to\s+(?:save|write|create|type|make)\b",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-    // Text inside quotes is a value, not a command: "a -> b" redirects nothing.
-    private static readonly Regex QuotedText = new(
-        @"'(?:[^']|'')*'|""(?:[^""`]|`.)*""",
-        RegexOptions.Singleline | RegexOptions.CultureInvariant);
-
-    private static readonly Regex FileWrite = new(
-        @"\b(?:Set-Content|Add-Content|Out-File|Tee-Object)\b" +
-        @"|\bNew-Item\b[^;|\r\n]*\s-Value\b" +
-        @"|\[(?:System\.)?IO\.File\]::(?:Write|Append)" +
-        @"|\bIO\.StreamWriter\b" +
-        @"|(?<![-=<>])>{1,2}\s*(?!\$null\b|&|nul\b)(?=[""'$\w.\\/~])",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
     /// <summary>
     /// A task that names Notepad wants the files written there. Gemini 3.8 Flash
     /// planned to write all five country files with Set-Content and to open and
     /// close Notepad only "to satisfy the app requirement".
     /// </summary>
-    public static bool NotepadRequired(string? goal) => goal is not null && NotepadAsTool.IsMatch(goal);
+    public static bool NotepadRequired(string? goal) => goal is not null && ShellDialect.EditorAsTool.IsMatch(goal);
 
     /// <summary>True when the action, or any step of a batch, runs PowerShell that writes a file.</summary>
     public static bool WritesFileWithPowerShell(AgentAction action)
     {
         var name = action.Action.Trim().ToLowerInvariant();
         if (name == "batch") return action.GetActionList("steps").Any(WritesFileWithPowerShell);
-        return name == "run_powershell" && PowerShellWritesFile(action.GetString("command"));
+        return name == ShellDialect.Action && PowerShellWritesFile(action.GetString("command"));
     }
 
     /// <summary>Folders, zips, reads and sums pass; Set-Content, Out-File, &gt; and the like do not.</summary>
     public static bool PowerShellWritesFile(string? command) =>
-        !string.IsNullOrWhiteSpace(command) && FileWrite.IsMatch(QuotedText.Replace(command, "\"\""));
+        !string.IsNullOrWhiteSpace(command) && ShellDialect.WritesFile.IsMatch(ShellDialect.QuotedText.Replace(command, "\"\""));
 }
 
 /// <summary>
@@ -404,8 +383,8 @@ internal static class ClipboardPolicy
         }
 
         if (name == "vantage_set_clipboard") return (false, true);
-        if (name == "run_powershell"
-            && (action.GetString("command") ?? string.Empty).Contains("Set-Clipboard", StringComparison.OrdinalIgnoreCase))
+        if (name == ShellDialect.Action
+            && ShellDialect.SetsClipboard(action.GetString("command") ?? string.Empty))
             return (false, true);
 
         var chord = name switch

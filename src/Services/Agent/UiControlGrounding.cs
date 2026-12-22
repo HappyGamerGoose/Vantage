@@ -151,7 +151,9 @@ internal static class UiControlGrounding
                     if (!TargetRoles.Contains(role)) continue;
                     if (controls.Count >= MaxControls && role != TabRole) continue;
                     var name = (element.CachedName ?? string.Empty).Trim();
-                    if (name.Length < MinNameLength) continue;
+                    if (name.Length < ShellDialect.ShortestControlName) continue;
+                    // A lone character from an icon font says nothing.
+                    if (name.Length == 1 && char.GetUnicodeCategory(name[0]) == System.Globalization.UnicodeCategory.PrivateUse) continue;
                     var rect = element.CachedBoundingRectangle;
                     var width = Math.Max(0, rect.right - rect.left);
                     var height = Math.Max(0, rect.bottom - rect.top);
@@ -238,7 +240,9 @@ internal static class UiControlGrounding
             pattern.SetValue(value);
             try { target.SetFocus(); } catch { /* the value is set; focus only matters for Enter */ }
             var after = pattern.CurrentValue ?? string.Empty;
-            return after == value ? after : null;
+            // A field may change what it is given, such as adding spaces to a number
+            // or cutting it short. Typing it again would put it there twice.
+            return after == value || after != current ? after : null;
         }
         catch
         {
@@ -753,7 +757,7 @@ internal static class FastPathPolicy
             case "type_text" or "type_window_text" or "set_value"
                 or "key" or "press_key" or "press_window_key" or "click_element"
                 or "launch_app" or "focus_app" or "resize_app" or "close_app"
-                or "run_powershell" or "done" or "wait" or "vantage_set_clipboard":
+                or ShellDialect.Action or "done" or "wait" or "vantage_set_clipboard":
                 return true;
 
             default:

@@ -127,7 +127,7 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                AppWindow.Resize(new SizeInt32(1180, 760));
+                AppWindow.Resize(new SizeInt32 { Width = 1180, Height = 760 });
             }
         }
         catch (Exception ex)
@@ -148,6 +148,22 @@ public sealed partial class MainWindow : Window
     public ObservableCollection<Conversation> FilteredConversations { get; } = new();
 
     public ObservableCollection<SearchResult> SearchResults { get; } = new();
+
+    /// <summary>Below this the sidebar and the composer no longer fit side by side.</summary>
+    private void SetMinimumWindowSize()
+    {
+        try
+        {
+            if (AppWindow.Presenter is not Microsoft.UI.Windowing.OverlappedPresenter presenter) return;
+            var scale = RootGrid.XamlRoot.RasterizationScale;
+            presenter.PreferredMinimumWidth = (int)(600 * scale);
+            presenter.PreferredMinimumHeight = (int)(420 * scale);
+        }
+        catch (Exception ex)
+        {
+            App.LogStartup($"Minimum window size skipped: {ex.Message}");
+        }
+    }
 
     private async void RootGrid_Loaded(object sender, RoutedEventArgs e)
     {
@@ -172,6 +188,7 @@ public sealed partial class MainWindow : Window
         RenderProviderCards();
         UpdateSidebarVisibility(animate: false);
         UpdateComposerFocus();
+        SetMinimumWindowSize();
 
         await LoadConversationsAsync();
 

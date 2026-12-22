@@ -2,23 +2,15 @@
 // Vantage — MainWindow.CopyButton.cs
 //
 // Per-message "Copy" affordance. Each chat message in the DataTemplate
-// has a small icon button below the bubble; clicking it copies the
-// message text to the clipboard via WindowsAppManager.WriteClipboard,
-// then flips the icon to a checkmark for ~1.5 s as visual feedback.
+// has a small icon button that appears on hover or focus; clicking it
+// copies the message text to the clipboard via WindowsAppManager, then
+// flips the icon to a checkmark for ~1.5 s as visual feedback.
 //
-// Robustness notes (post-mortem of v1.5.44 crash):
-//   * v1.5.44 grabbed AccentBrush via Application.Current.Resources —
-//     but AccentBrush lives in MainWindow.xaml's <Grid.Resources>, not
-//     the app-level dictionary, so that lookup returned null and the
-//     FontIcon got Foreground=null. Combined with the dead-code
-//     if/else that captured a `message` variable it never used, the
-//     first copy click on a fresh app launch could NRE deep inside
-//     WinUI's brush resolution. v1.5.50 uses a hard-coded
-//     SolidColorBrush (#0078D4 — the same hex as AccentBrush in the
-//     XAML) and a single, identical feedback path for both tag
-//     states, so there is no longer a code path that depends on
-//     the application's resource dictionary being in any particular
-//     state.
+// Robustness notes:
+//   * The checkmark's colour comes through BrushResolver, which falls back
+//     to a fixed colour. AccentBrush lives in the window's own resources,
+//     not the application's, and looking it up there once returned null and
+//     crashed the first copy after launch.
 //   * All UI mutations go through the button's DispatcherQueue, so
 //     the feedback swap is safe even if the click handler is invoked
 //     from a non-UI thread (e.g. an automation framework).
@@ -28,14 +20,12 @@
 //     feedback windows or leaking DispatcherQueueTimer instances.
 
 using System.Collections.Generic;
-using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Vantage.Models;
 using Vantage.Services;
-using Windows.UI;
 
 namespace Vantage;
 
@@ -46,13 +36,6 @@ public sealed partial class MainWindow
     // every Segoe font and is unambiguous at small sizes.
     private const string CopyGlyph  = "\uE8C8";
     private const string CheckGlyph = "\uE73E";
-
-    // Hard-coded fallback for the checkmark foreground. Matches the
-    // AccentBrush hex (#0078D4) in MainWindow.xaml so the feedback
-    // checkmark is visually consistent with the rest of the app
-    // without depending on a resource lookup that might race with
-    // page initialization.
-    private static readonly SolidColorBrush s_checkmarkBrush = new(Color.FromArgb(0xFF, 0x00, 0x78, 0xD4));
 
     // Per-button feedback timer. We key on the button instance so a
     // rapid second click on the same message just resets the same
@@ -147,8 +130,8 @@ public sealed partial class MainWindow
         // behavioral difference.
         button.Content = new FontIcon
         {
-            FontSize = 14,
-            Foreground = s_checkmarkBrush,
+            FontSize = 13,
+            Foreground = RunBrush.Accent,
             Glyph = CheckGlyph,
         };
 

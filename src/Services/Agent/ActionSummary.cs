@@ -28,7 +28,7 @@ internal static class ActionSummary
             "focus_app" or "activate_window" => "Switching windows",
             "close_app" => "Closing a window",
             "kill_process" => "Ending a program",
-            "run_powershell" => "Running a PowerShell command",
+            ShellDialect.Action => $"Running a {ShellDialect.Name} command",
             "read_text" => "Reading the window",
             "list_windows" or "get_window_state" or "list_apps" or "list_processes" or "frontmost_app" or "displays" or "cursor_position" => "Checking what is open",
             "wait" or "wait_for_app" => "Waiting",

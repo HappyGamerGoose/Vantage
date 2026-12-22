@@ -28,7 +28,7 @@ public sealed class VantageACI
         "highlight_text_span", "activate_window", "click_element",
         "click_window_xy", "scroll_window", "drag_window", "set_value",
         "type_window_text", "press_window_key", "launch_app", "focus_app",
-        "resize_app", "close_app", "wait", "run_powershell",
+        "resize_app", "close_app", "wait", ShellDialect.Action,
         "vantage_set_clipboard", "done"
     };
     private readonly LMMEngine _groundingEngine;
@@ -52,7 +52,7 @@ public sealed class VantageACI
     public VantageACI(
         LMMEngine engine,
         WindowsAutomationService.MonitorGeometry monitor,
-        string platform = "windows")
+        string platform = ShellDialect.SystemName)
     {
         _groundingEngine = engine;
         _monitor = monitor;
@@ -264,7 +264,7 @@ public sealed class VantageACI
                 "close_app"        => DoCloseApp(action),
                 "wait_for_app"     => await DoWaitForAppAsync(action, ct),
                 "kill_process"     => DoKillProcess(action),
-                "run_powershell"   => await DoRunPowerShellAsync(action, ct),
+                ShellDialect.Action  => await DoRunPowerShellAsync(action, ct),
 
                 // ── Observation / data-collection tools ──
                 "list_apps"        => DoListApps(),
@@ -374,7 +374,7 @@ public sealed class VantageACI
                 byOcr = LastReadExcerpts.Count > 0;
             }
         }
-        if (LastReadUnavailable)
+        if (LastReadUnavailable && LastReadExcerpts.Count == 0)
         {
             return new ActionResult(ActionOutcome.Success,
                 "this window exposes no readable text, and OCR found none in it either. A value here can only come from the screenshot: pass `unconfirmed: true` when typing it, and the run will be reported as needing review.");
@@ -385,7 +385,8 @@ public sealed class VantageACI
                 $"read_text found {LastReadExcerpts.Count} passage(s) in \"{readName}\"" +
                 (byOcr ? " by OCR from the window's pixels, so check that each character makes sense" : "") +
                 "; they are in TEXT_READ" +
-                (moreMatches ? ". There are more matches: send the same read_text again for the next ones, or search a more specific word." : ""));
+                (moreMatches ? ". There are more matches: send the same read_text again for the next ones, or search a more specific word." : "") +
+                (LastReadUnavailable ? ". The window exposes nothing else, so any other value can only come from the screenshot: pass `unconfirmed: true` when typing one, and the run will be reported as needing review." : ""));
         }
         return new ActionResult(ActionOutcome.Success, resumed
             ? $"there are no further matches in \"{readName}\": every match has been returned and is in TEXT_READ. Search a different word."
@@ -1123,16 +1124,7 @@ public sealed class VantageACI
             }
         }
 
-        try
-        {
-            using var ms = new MemoryStream(bytes);
-            using var img = System.Drawing.Image.FromStream(ms, false, false);
-            return (img.Width, img.Height);
-        }
-        catch
-        {
-            return (0, 0);
-        }
+        return ShellDialect.ImageSize(bytes);
     }
 
     internal static (int Width, int Height) ReadPngDimensions(byte[] png)
@@ -1192,7 +1184,7 @@ public sealed class VantageACI
         var ok = WindowsAppManager.FocusWindowByTitle(title);
         if (!ok && title.Contains("settings", StringComparison.OrdinalIgnoreCase))
         {
-            var launch = await WindowsAppManager.LaunchAndFocusAppAsync("ms-settings:", 8_000, ct);
+            var launch = await WindowsAppManager.LaunchAndFocusAppAsync(ShellDialect.SettingsApp, 8_000, ct);
             if (launch.Started)
                 return new ActionResult(ActionOutcome.Success,
                     launch.Focused ? "opened and focused Settings" : "opened Settings");
@@ -1295,7 +1287,7 @@ public sealed class VantageACI
     {
         var command = action.GetString("command");
         if (string.IsNullOrWhiteSpace(command))
-            return new ActionResult(ActionOutcome.Failed, "run_powershell requires `command`");
+            return new ActionResult(ActionOutcome.Failed, ShellDialect.Action + " requires `command`");
 
         var timeout = action.GetInt("timeout_seconds");
         var timeoutSeconds = Math.Clamp(timeout is > 0 ? timeout.Value : 30, 1, 600);
@@ -1313,10 +1305,10 @@ public sealed class VantageACI
             s.Length <= max ? s : s.Substring(0, max / 2) + "\n…[truncated]…\n" + s.Substring(s.Length - max / 2);
         var outTrunc = HeadTail(r.StdOut, 800);
         var errTrunc = HeadTail(r.StdErr, 400);
-        var pwshNote = $"pwsh_exit={r.ExitCode}\nout:\n{outTrunc}\nerr:\n{errTrunc}".Trim();
+        var pwshNote = $"{ShellDialect.ResultPrefix}_exit={r.ExitCode}\nout:\n{outTrunc}\nerr:\n{errTrunc}".Trim();
         AddNote(pwshNote, FactLedger.WithoutEchoedValues(pwshNote, command));
         var timedOut = r.StdErr.Contains("[timeout after", StringComparison.Ordinal);
-        var summary = $"pwsh exit={r.ExitCode} out={outTrunc.Length}ch err={errTrunc.Length}ch";
+        var summary = $"{ShellDialect.ResultPrefix} exit={r.ExitCode} out={outTrunc.Length}ch err={errTrunc.Length}ch";
         if (timedOut) summary += $" (timed out after {timeoutSeconds}s; retry with a larger timeout_seconds)";
         else if (r.ExitCode != 0 && errTrunc.Length > 0) summary += $": {errTrunc.Trim().Split('\n')[0].Trim()}";
         return new ActionResult(r.ExitCode == 0 ? ActionOutcome.Success : ActionOutcome.Failed, summary);
@@ -1342,7 +1334,22 @@ public sealed class VantageACI
         "down"               => Windows.System.VirtualKey.Down,
         "left"               => Windows.System.VirtualKey.Left,
         "right"              => Windows.System.VirtualKey.Right,
-        _ when key.Length == 1 => (Windows.System.VirtualKey)char.ToUpperInvariant(key[0]),
+        "insert" or "ins"    => Windows.System.VirtualKey.Insert,
+        // Punctuation keys have their own codes. Cast from the character, "." was
+        // Delete and "-" was Insert.
+        "-" or "_" or "minus"       => (Windows.System.VirtualKey)189,
+        "=" or "+" or "equals" or "plus" => (Windows.System.VirtualKey)187,
+        "," or "<" or "comma"       => (Windows.System.VirtualKey)188,
+        "." or ">" or "period"      => (Windows.System.VirtualKey)190,
+        "/" or "?" or "slash"       => (Windows.System.VirtualKey)191,
+        ";" or ":" or "semicolon"   => (Windows.System.VirtualKey)186,
+        "`" or "~" or "grave"       => (Windows.System.VirtualKey)192,
+        "[" or "{" or "bracketleft" => (Windows.System.VirtualKey)219,
+        "\\" or "|" or "backslash"  => (Windows.System.VirtualKey)220,
+        "]" or "}" or "bracketright" => (Windows.System.VirtualKey)221,
+        "'" or "\"" or "quote"      => (Windows.System.VirtualKey)222,
+        [var letter] when char.IsAsciiLetterOrDigit(letter) => (Windows.System.VirtualKey)char.ToUpperInvariant(letter),
+        ['f', .. var number] when int.TryParse(number, out var n) && n is >= 1 and <= 24 => (Windows.System.VirtualKey)(0x6F + n),
         _ => throw new NotSupportedException($"Unknown virtual key '{key}'")
     };
 

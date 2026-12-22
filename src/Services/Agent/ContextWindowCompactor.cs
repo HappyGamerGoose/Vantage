@@ -16,18 +16,6 @@ namespace Vantage.Services.Agent;
 
 public static class ContextWindowCompactor
 {
-    // A folder may have spaces in its name when a backslash follows it, as in
-    // C:\Users\Name\Desktop\Vantage Final Test\raw\Canada.txt. The last part
-    // may not: there, a space could as well start the next words of a sentence.
-    private static readonly Regex FilePathRegex = new(
-        @"(?:[a-zA-Z]:\\(?:[^\\/:*?""<>|\r\n\t,;]{1,80}\\)*[^\\/:*?""<>|\r\n\t ,;]+\.[a-zA-Z0-9]{1,8})|(?:\b[a-zA-Z]:\\(?:[^\\/:*?""<>|\r\n\t,;]{1,80}\\)*[A-Za-z0-9_\-\.]*)",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-    // PowerShell names the folder it lists on a line of its own, spaces and all.
-    private static readonly Regex DirectoryLineRegex = new(
-        @"^[ \t]*Directory:[ \t]+([a-zA-Z]:\\[^\r\n]*?)[ \t]*\r?$",
-        RegexOptions.Compiled | RegexOptions.Multiline);
-
     private static readonly Regex EndsInExtension = new(@"\.[a-zA-Z0-9]{1,8}$", RegexOptions.Compiled);
 
     private static readonly Regex UrlRegex = new(
@@ -302,14 +290,14 @@ public static class ContextWindowCompactor
     {
         if (string.IsNullOrWhiteSpace(text)) return;
 
-        foreach (Match match in DirectoryLineRegex.Matches(text))
+        foreach (Match match in ShellDialect.DirectoryLine.Matches(text))
         {
-            var folder = match.Groups[1].Value.TrimEnd('\\', ' ');
+            var folder = match.Groups[1].Value.TrimEnd('\\', '/', ' ');
             if (folder.Length > 3) entities.Add(folder);
         }
 
         // File paths
-        foreach (Match match in FilePathRegex.Matches(text))
+        foreach (Match match in ShellDialect.FilePath.Matches(text))
         {
             var path = match.Value.Trim(' ', ',', ';', '"', '\'').TrimEnd('.');
             // A folder whose name goes on past a space cannot be told from the

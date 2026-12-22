@@ -749,11 +749,11 @@ public sealed class WindowsAutomationService
     }
 
     /// <summary>
-    /// Returns true while the Escape key is physically held down. Polled by
-    /// the orchestrator's panic monitor at ~20 Hz. Don't use this as a
-    /// single-shot edge detector — it'd race against fast Escape presses.
+    /// Returns true while the Escape key is held down, or once after the user
+    /// tapped it since the last call. Polled by the orchestrator's panic
+    /// monitor at ~20 Hz, which a quick tap would otherwise slip past.
     /// </summary>
-    public static bool IsEscapeHeld() => (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    public static bool IsEscapeHeld() => UserInputWatcher.TakeEscape() || (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
 
     // ── Mouse input (all coordinates are LOGICAL pixels) ────────
 

@@ -68,34 +68,18 @@ internal static class WindowLookup
         return NativeInterop.GetWindowTextW(window, sb, sb.Capacity) > 0 ? sb.ToString() : string.Empty;
     }
 
-    /// <summary>A path from a command with $env:, %VAR% and ~ filled in, or null when it is not absolute.</summary>
-    private static string? Expand(string path)
-    {
-        var expanded = Regex.Replace(path.Trim().Trim('"', '\''), @"\$env:(\w+)",
-            match => Environment.GetEnvironmentVariable(match.Groups[1].Value) ?? match.Value, RegexOptions.IgnoreCase);
-        expanded = Environment.ExpandEnvironmentVariables(expanded);
-        if (expanded.StartsWith("~\\", StringComparison.Ordinal))
-            expanded = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), expanded[2..]);
-        return Path.IsPathRooted(expanded) ? expanded : null;
-    }
-
     /// <summary>True when the path names a file that is already there.</summary>
     public static bool FileExists(string path)
     {
         try
         {
-            return Expand(path) is { } expanded && File.Exists(expanded);
+            return ShellDialect.Expand(path) is { } expanded && File.Exists(expanded);
         }
         catch
         {
             return false;
         }
     }
-
-    private static readonly HashSet<string> ScriptTextExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".js", ".wsf", ".wsh", ".hta", ".reg", ".inf", ".sct", ".appinstaller",
-    };
 
     /// <summary>
     /// The text of a script a command would run, so the user sees and the
@@ -106,9 +90,9 @@ internal static class WindowLookup
     {
         try
         {
-            if (Expand(path) is not { } expanded) return null;
+            if (ShellDialect.Expand(path) is not { } expanded) return null;
             var info = new FileInfo(expanded);
-            if (!info.Exists || info.Length > 512_000 || !ScriptTextExtensions.Contains(info.Extension)) return null;
+            if (!info.Exists || info.Length > 512_000 || !ShellDialect.IsScriptText(info)) return null;
             return SecretText.Redact(File.ReadAllText(info.FullName));
         }
         catch

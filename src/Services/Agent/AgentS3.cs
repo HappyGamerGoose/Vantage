@@ -27,7 +27,7 @@ public sealed class AgentS3
         string taskContextKey,
         bool enableReflection = true,
         double temperature = 0.0,
-        string platform = "windows",
+        string platform = ShellDialect.SystemName,
         bool textOnly = false,
         bool askBeforeRisky = true)
     {

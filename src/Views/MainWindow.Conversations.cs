@@ -84,14 +84,12 @@ public sealed partial class MainWindow
     private void ActivateConversation(Conversation? conversation)
     {
         _activeConversation = conversation;
-        ConversationTitleBlock.Text = conversation?.Title ?? "New chat";
+        ConversationTitleBlock.Text = conversation?.Title ?? string.Empty;
         ConversationSubtitleBlock.Text = conversation is null
             ? "Chat or act on your PC"
             : $"{conversation.Messages.Count} {(conversation.Messages.Count == 1 ? "message" : "messages")}  •  stored locally";
         MessagesList.ItemsSource = conversation?.Messages;
-        EmptyState.Visibility = conversation is null || conversation.Messages.Count == 0
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        SetEmptyWorkspace(conversation is null || conversation.Messages.Count == 0);
 
         ConversationList.SelectedItem = conversation;
 

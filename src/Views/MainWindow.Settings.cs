@@ -21,12 +21,11 @@ public sealed partial class MainWindow
         {
             var version = typeof(App).Assembly.GetName().Version
                 ?? new Version(1, 9, 0);
-            AboutVersionText.Text =
-                $"Vantage v{version.Major}.{version.Minor}.{version.Build} - Local-first AI control panel for Windows.";
+            AboutVersionText.Text = $"Vantage {version.Major}.{version.Minor}.{version.Build}";
         }
         catch
         {
-            AboutVersionText.Text = "Vantage - Local-first AI control panel for Windows.";
+            AboutVersionText.Text = "Vantage";
         }
     }
 

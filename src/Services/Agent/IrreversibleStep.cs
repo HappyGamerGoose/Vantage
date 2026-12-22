@@ -41,19 +41,19 @@ internal static class IrreversibleStep
         @"^(?:click\s+)?(?:on\s+)?(?:the\s+)?(?:(?:blue|green|red|primary|big|large|main|final|bottom|top)\s+)*" +
         @"(?<label>\w[\w\s-]{0,30}?)\s+(?:button|icon|link|arrow)\b");
     private static readonly Regex Anywhere = R(@"(?<![\w-])(?<label>send|post|publish|submit|tweet)\s+(?:button|icon|arrow)\b");
-    private static readonly Regex SendsMail = R(@"(?<![\w-])(?:Send-MailMessage|Send-MgUserMail(?:Message)?)(?![\w-])");
     private static readonly Regex MailTitle = R(@"\b(?:gmail|outlook|yahoo mail|proton ?mail|zoho mail|icloud mail|inbox|compose|new message)\b");
     private static readonly Regex ChatTitle = R(@"\b(?:whatsapp|messenger|slack|discord|teams|telegram|signal|google chat|chat|messages)\b");
 
     private static readonly HashSet<string> MailApps = new(StringComparer.OrdinalIgnoreCase)
     {
-        "outlook", "olk", "thunderbird", "hxoutlook", "mailspring", "mailbird",
+        "outlook", "olk", "thunderbird", "hxoutlook", "mailspring", "mailbird", "claws-mail", "betterbird",
     };
 
     private static readonly HashSet<string> ChatApps = new(StringComparer.OrdinalIgnoreCase)
     {
         "teams", "ms-teams", "slack", "discord", "whatsapp", "whatsapp.root", "telegram", "signal",
         "messenger", "skype", "element", "zoom", "wechat", "line", "viber",
+        "discordcanary", "vesktop", "pidgin", "hexchat", "gajim",
     };
 
     /// <summary>
@@ -123,8 +123,8 @@ internal static class IrreversibleStep
                     if (combo != "shift+enter") typed = false;
                     break;
                 }
-                case "run_powershell":
-                    if (SendsMail.IsMatch(step.GetString("command") ?? string.Empty)) return "send an email";
+                case ShellDialect.Action:
+                    if (ShellDialect.SendsMail.IsMatch(step.GetString("command") ?? string.Empty)) return "send an email";
                     break;
             }
         }
@@ -175,7 +175,7 @@ internal static class IrreversibleStep
         return (
             MailApps.Contains(process) || (browser && MailTitle.IsMatch(title)),
             ChatApps.Contains(process) || (browser && ChatTitle.IsMatch(title)),
-            process.Equals("explorer", StringComparison.OrdinalIgnoreCase));
+            ShellDialect.FileManagers.Contains(process));
     }
 
     private static readonly char[] LineBreaks = { '\n', '\r' };

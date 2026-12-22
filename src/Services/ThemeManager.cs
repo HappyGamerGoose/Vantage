@@ -21,6 +21,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
@@ -35,7 +36,7 @@ public static class ThemeManager
     // and the page, sidebar, cards, strokes and text are tinted toward it.
     // That is what makes switching palette feel like a different theme
     // instead of a recoloured button. Lightness values are fixed so contrast
-    // stays predictable (primary text ≥ 12:1, secondary ≥ 6:1, muted ≥ 4:1).
+    // stays predictable (primary text ≥ 11:1, secondary ≥ 6:1, muted ≥ 4.5:1).
     private static ThemeNeutralSet BuildNeutral(ThemePalette p, bool dark)
     {
         var h = p.Hue;
@@ -47,45 +48,43 @@ public static class ThemeManager
         if (!dark)
         {
             return new ThemeNeutralSet(
-                Page            : C(0.30, 0.970),
-                Surface         : C(0.25, 0.990),
+                Page            : C(0.30, 0.992),
                 SurfaceElevated : "#FFFFFFFF",
-                SubtleSurface   : C(0.30, 0.945),
-                Stroke          : C(0.30, 0.20, "20"),
-                SoftStroke      : C(0.30, 0.20, "14"),
-                Hairline        : C(0.30, 0.20, "0C"),
-                PrimaryText     : C(0.28, 0.11),
-                SecondaryText   : C(0.12, 0.35),
-                MutedText       : C(0.10, 0.48),
-                PaneStart       : C(0.35, 0.925, "C8"),
-                PaneEnd         : C(0.35, 0.925),
+                SubtleSurface   : C(0.28, 0.960),
+                Stroke          : C(0.30, 0.18, "26"),
+                SoftStroke      : C(0.30, 0.18, "18"),
+                Hairline        : C(0.30, 0.18, "10"),
+                PrimaryText     : C(0.30, 0.10),
+                SecondaryText   : C(0.12, 0.33),
+                MutedText       : C(0.10, 0.41),
+                PaneStart       : C(0.32, 0.945, "D8"),
+                PaneEnd         : C(0.32, 0.945),
                 Composer        : "#FFFFFFFF",
-                ComposerBorder  : C(0.25, 0.85),
-                Hover           : C(0.40, 0.40, "12"),
-                Background      : C(0.30, 0.970),
-                Rail            : C(0.35, 0.925),
-                ChatCanvas      : C(0.25, 0.992));
+                ComposerBorder  : C(0.22, 0.84),
+                Hover           : C(0.35, 0.28, "10"),
+                ChatCanvas      : C(0.30, 0.992),
+                Selected        : "#F2FFFFFF",
+                InputFill       : C(0.28, 0.975));
         }
 
         return new ThemeNeutralSet(
-            Page            : C(0.14, 0.105),
-            Surface         : C(0.13, 0.130),
-            SurfaceElevated : C(0.13, 0.150),
-            SubtleSurface   : C(0.13, 0.185),
-            Stroke          : C(0.20, 0.90, "22"),
-            SoftStroke      : C(0.20, 0.90, "16"),
-            Hairline        : C(0.20, 0.90, "0E"),
-            PrimaryText     : C(0.10, 0.94),
-            SecondaryText   : C(0.10, 0.73),
-            MutedText       : C(0.08, 0.57),
-            PaneStart       : C(0.16, 0.075, "D8"),
-            PaneEnd         : C(0.16, 0.075),
-            Composer        : C(0.13, 0.155),
-            ComposerBorder  : C(0.12, 0.25),
-            Hover           : C(0.20, 0.85, "14"),
-            Background      : C(0.14, 0.105),
-            Rail            : C(0.16, 0.075),
-            ChatCanvas      : C(0.14, 0.110));
+            Page            : C(0.16, 0.092),
+            SurfaceElevated : C(0.14, 0.128),
+            SubtleSurface   : C(0.13, 0.170),
+            Stroke          : C(0.20, 0.90, "26"),
+            SoftStroke      : C(0.20, 0.90, "18"),
+            Hairline        : C(0.20, 0.90, "10"),
+            PrimaryText     : C(0.12, 0.945),
+            SecondaryText   : C(0.10, 0.72),
+            MutedText       : C(0.08, 0.58),
+            PaneStart       : C(0.20, 0.060, "E0"),
+            PaneEnd         : C(0.20, 0.060),
+            Composer        : C(0.14, 0.135),
+            ComposerBorder  : C(0.13, 0.235),
+            Hover           : C(0.20, 0.88, "12"),
+            ChatCanvas      : C(0.16, 0.092),
+            Selected        : C(0.20, 0.88, "1C"),
+            InputFill       : C(0.14, 0.100));
     }
 
     /// <summary>HSL (h in degrees, s/l in 0..1) to the "#AARRGGBB" form ParseColor reads.</summary>
@@ -123,7 +122,7 @@ public static class ThemeManager
             new AccentSet("#5FDC8A", "#7DE7A1", "#46C070", "#12361F", "#505FDC8A"),
             Hue: 142, TintStrength: 1.0),
 
-        // 2. Violet — the default; vivid indigo-violet.
+        // 2. Violet — vivid indigo-violet.
         new ThemePalette("Violet",
             new AccentSet("#6A4DF4", "#7C63F7", "#5538D8", "#F0ECFF", "#266A4DF4"),
             new AccentSet("#A99BFF", "#BBB0FF", "#8F7FF0", "#2A2250", "#50A99BFF"),
@@ -134,13 +133,13 @@ public static class ThemeManager
         new ThemePalette("Yellow",
             new AccentSet("#A56700", "#BA7600", "#8A5500", "#FFF3D1", "#26A56700"),
             new AccentSet("#FFCB47", "#FFD86F", "#F2B72A", "#3D2F0C", "#50FFCB47"),
-            Hue: 42, TintStrength: 1.0),
+            Hue: 42, TintStrength: 1.0, Swatch: "#E9A800"),
 
-        // 4. Blue — clear cobalt.
+        // 4. Blue — the default; the blue of the Vantage mark.
         new ThemePalette("Blue",
-            new AccentSet("#2468E8", "#3A7BF0", "#1B54C7", "#E7F0FF", "#262468E8"),
-            new AccentSet("#6AAEFF", "#86BEFF", "#4F97EE", "#14274A", "#506AAEFF"),
-            Hue: 220, TintStrength: 1.0),
+            new AccentSet("#1B62EA", "#2F74F4", "#124DC2", "#E9F1FF", "#261B62EA"),
+            new AccentSet("#74AEFF", "#8FBEFF", "#5A97EE", "#152A4D", "#5074AEFF"),
+            Hue: 218, TintStrength: 1.0),
 
         // 5. Teal — the classic Vantage accent, brightened.
         new ThemePalette("Teal",
@@ -167,12 +166,14 @@ public static class ThemeManager
             Hue: 218, TintStrength: 0.45),
     };
 
+    public const string DefaultPalette = "Blue";
+
     public static ThemePalette GetPalette(string name)
     {
         foreach (var p in Palettes)
             if (string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase))
                 return p;
-        return Palettes[1]; // default Violet
+        return Palettes.First(p => p.Name == DefaultPalette);
     }
 
     private sealed class ColorTransition
@@ -211,7 +212,6 @@ public static class ThemeManager
 
         // Neutrals — page surfaces, text, separators, composer chrome
         Queue("PageBrush",              neutral.Page);
-        Queue("SurfaceBrush",           neutral.Surface);
         Queue("SurfaceElevatedBrush",   neutral.SurfaceElevated);
         Queue("SubtleSurfaceBrush",     neutral.SubtleSurface);
         Queue("StrokeBrush",            neutral.Stroke);
@@ -221,19 +221,17 @@ public static class ThemeManager
         Queue("SecondaryTextBrush",     neutral.SecondaryText);
         Queue("MutedTextBrush",         neutral.MutedText);
         Queue("PaneBrush",              neutral.PaneStart);
-        Queue("RailBrush",              neutral.Rail);
         Queue("ChatCanvasBrush",        neutral.ChatCanvas);
         Queue("HoverBrush",             neutral.Hover);
         Queue("ComposerBrush",          neutral.Composer);
         Queue("ComposerBorderBrush",    neutral.ComposerBorder);
         Queue("InputBrush",             neutral.Composer);
-        Queue("PendingBackgroundBrush", neutral.Page);
 
         // Text inputs: inset fill + themed border/placeholder in every state,
         // so WinUI's system greys never show through (see MainWindow.xaml).
-        Queue("TextControlBackground",                       neutral.SubtleSurface);
-        Queue("TextControlBackgroundPointerOver",            neutral.SubtleSurface);
-        Queue("TextControlBackgroundFocused",                neutral.SubtleSurface);
+        Queue("TextControlBackground",                       neutral.InputFill);
+        Queue("TextControlBackgroundPointerOver",            neutral.InputFill);
+        Queue("TextControlBackgroundFocused",                neutral.InputFill);
         Queue("TextControlBackgroundDisabled",               WithAlpha(neutral.SubtleSurface, "80"));
         Queue("TextControlBorderBrush",                      neutral.ComposerBorder);
         Queue("TextControlBorderBrushPointerOver",           neutral.Stroke);
@@ -254,10 +252,10 @@ public static class ThemeManager
         Queue("ToggleSwitchStrokeOn",                        accent.Accent);
         Queue("ToggleSwitchStrokeOnPointerOver",             accent.AccentHover);
         Queue("ToggleSwitchStrokeOnPressed",                 accent.AccentPressed);
-        Queue("ComboBoxBackground",                          neutral.SubtleSurface);
-        Queue("ComboBoxBackgroundPointerOver",               neutral.SubtleSurface);
-        Queue("ComboBoxBackgroundPressed",                   neutral.SubtleSurface);
-        Queue("ComboBoxBackgroundFocused",                   neutral.SubtleSurface);
+        Queue("ComboBoxBackground",                          neutral.InputFill);
+        Queue("ComboBoxBackgroundPointerOver",               neutral.InputFill);
+        Queue("ComboBoxBackgroundPressed",                   neutral.InputFill);
+        Queue("ComboBoxBackgroundFocused",                   neutral.InputFill);
         Queue("ComboBoxBorderBrush",                         neutral.ComposerBorder);
         Queue("ComboBoxBorderBrushPointerOver",              neutral.Stroke);
         Queue("ComboBoxBorderBrushPressed",                  neutral.Stroke);
@@ -269,8 +267,8 @@ public static class ThemeManager
         Queue("AccentHoverBrush",       accent.AccentHover);
         Queue("AccentPressedBrush",     accent.AccentPressed);
         Queue("AccentSoftBrush",        accent.AccentSoft);
-        Queue("PaneEdgeBrush",          neutral.SoftStroke);
-        Queue("PanelTintBrush",         WithAlpha(accent.Accent, darkMode ? "38" : "26"));
+        Queue("FocusEdgeBrush",         WithAlpha(accent.Accent, darkMode ? "A0" : "90"));
+        Queue("SelectedBrush",          neutral.Selected);
 
         // Dark accents are pale, so what sits on them has to be dark.
         var onAccent = darkMode ? "#FF11131A" : "#FFFFFFFF";
@@ -278,13 +276,13 @@ public static class ThemeManager
 
         // Stock controls: without these, hover states and dialog buttons
         // fall back to WinUI's system greys and system accent.
-        Queue("ButtonBackground",                 neutral.SubtleSurface);
-        Queue("ButtonBackgroundPointerOver",      neutral.SoftStroke);
+        Queue("ButtonBackground",                 darkMode ? neutral.SubtleSurface : neutral.SurfaceElevated);
+        Queue("ButtonBackgroundPointerOver",      darkMode ? neutral.Stroke : neutral.SubtleSurface);
         Queue("ButtonBackgroundPressed",          neutral.Stroke);
         Queue("ButtonForeground",                 neutral.PrimaryText);
         Queue("ButtonForegroundPointerOver",      neutral.PrimaryText);
         Queue("ButtonForegroundPressed",          neutral.PrimaryText);
-        Queue("ButtonBorderBrush",                neutral.SoftStroke);
+        Queue("ButtonBorderBrush",                neutral.Stroke);
         Queue("ButtonBorderBrushPointerOver",     neutral.Stroke);
         Queue("ButtonBorderBrushPressed",         neutral.Stroke);
         Queue("AccentButtonBackground",           accent.Accent);
@@ -293,6 +291,9 @@ public static class ThemeManager
         Queue("AccentButtonForeground",           onAccent);
         Queue("AccentButtonForegroundPointerOver", onAccent);
         Queue("AccentButtonForegroundPressed",    onAccent);
+        Queue("AccentButtonBorderBrush",          accent.Accent);
+        Queue("AccentButtonBorderBrushPointerOver", accent.AccentHover);
+        Queue("AccentButtonBorderBrushPressed",   accent.AccentPressed);
         Queue("CheckBoxCheckBackgroundFillChecked",            accent.Accent);
         Queue("CheckBoxCheckBackgroundFillCheckedPointerOver", accent.AccentHover);
         Queue("CheckBoxCheckBackgroundFillCheckedPressed",     accent.AccentPressed);
@@ -303,8 +304,21 @@ public static class ThemeManager
         Queue("CheckBoxCheckGlyphForegroundCheckedPointerOver", onAccent);
         Queue("CheckBoxCheckGlyphForegroundCheckedPressed",     onAccent);
 
-        SetGradientStops(root, "AccentGradientBrush", accent.AccentHover, accent.Accent);
-        SetGradientStops(root, "HeroGlowBrush", WithAlpha(accent.Accent, darkMode ? "2E" : "26"), WithAlpha(accent.Accent, "00"));
+        // Open lists, menus and dialogs live outside the page and would
+        // otherwise show WinUI's own greys.
+        Queue("ComboBoxDropDownBackground",             neutral.SurfaceElevated);
+        Queue("ComboBoxDropDownBorderBrush",            neutral.Stroke);
+        Queue("ComboBoxItemBackgroundPointerOver",      neutral.Hover);
+        Queue("ComboBoxItemBackgroundPressed",          neutral.SoftStroke);
+        Queue("ComboBoxItemBackgroundSelected",         neutral.Hover);
+        Queue("ComboBoxItemBackgroundSelectedUnfocused", neutral.Hover);
+        Queue("ComboBoxItemBackgroundSelectedPointerOver", neutral.SoftStroke);
+        Queue("ComboBoxItemBackgroundSelectedPressed",  neutral.SoftStroke);
+        Queue("ComboBoxItemPillFillBrush",              accent.Accent);
+        Queue("ContentDialogTopOverlay",                neutral.SurfaceElevated);
+        Queue("ContentDialogBorderBrush",               neutral.Stroke);
+        Queue("ContentDialogSeparatorBorderBrush",      "#00000000");
+        Queue("ContentDialogForeground",                neutral.PrimaryText);
 
         // Warm / Success / Danger
         // "Warm" colours the Stop button: a clear coral-red in both modes so
@@ -321,51 +335,33 @@ public static class ThemeManager
         Queue("SuccessBrush",           successAccent);
         Queue("SuccessSoftBrush",       successSoft);
         Queue("DangerBrush",            dangerAccent);
+        Queue("DangerSoftBrush",        darkMode ? "#3A1B20" : "#FDEBEC");
+        Queue("WarningBrush",           darkMode ? "#F5B942" : "#8F5600");
+        Queue("WarningSoftBrush",       darkMode ? "#362A12" : "#FFF3D9");
 
         var errorText = darkMode ? "#FF9A9A" : "#B3261E";
         Queue("ErrorTextBrush",         errorText);
 
         // Message bubbles & avatars
-        var bubbleUser          = darkMode ? WithAlpha(accent.Accent, "26") : accent.AccentSoft;
+        var bubbleUser          = accent.AccentSoft;
         var bubbleAssistant     = "#00FFFFFF";
         var bubbleError         = darkMode ? "#33191D" : "#FFF0F1";
-        var bubbleBorderUser    = WithAlpha(accent.Accent, darkMode ? "2A" : "1C");
+        var bubbleBorderUser    = "#00000000";
         var bubbleBorderAssist  = "#00000000";
         var bubbleBorderError   = darkMode ? "#40FF8A90" : "#F6CDD0";
         var avatarUser          = neutral.SubtleSurface;
         var avatarAssistant     = darkMode ? WithAlpha(accent.Accent, "38") : accent.AccentSoft;
         var avatarError         = darkMode ? "#33191D" : "#FFF0F1";
-        var authorText          = darkMode
-                                    ? WithAlpha(accent.Accent, "FF")
-                                    : WithAlpha(accent.AccentPressed, "FF");
         Queue("BubbleUserBrush",            bubbleUser);
         Queue("BubbleAssistantBrush",       bubbleAssistant);
         Queue("BubbleErrorBrush",           bubbleError);
         Queue("BubbleBorderUserBrush",      bubbleBorderUser);
         Queue("BubbleBorderAssistantBrush", bubbleBorderAssist);
         Queue("BubbleBorderErrorBrush",     bubbleBorderError);
-        Queue("AvatarUserBrush",            avatarUser);
-        Queue("AvatarAssistantBrush",       avatarAssistant);
-        Queue("AvatarErrorBrush",           avatarError);
-        Queue("AuthorTextBrush",            authorText);
+        Queue("AuthorTextBrush",            neutral.PrimaryText);
         Queue("AuthorErrorBrush",           errorText);
 
         ApplyBrushSwaps(root, targets, animate);
-    }
-
-    private static void SetGradientStops(FrameworkElement root, string key, string first, string last)
-    {
-        if (!root.Resources.TryGetValue(key, out var value)) return;
-        // RadialGradientBrush is a composition brush, not a GradientBrush.
-        IList<GradientStop>? stops = value switch
-        {
-            GradientBrush gradient => gradient.GradientStops,
-            RadialGradientBrush radial => radial.GradientStops,
-            _ => null,
-        };
-        if (stops is null || stops.Count < 2) return;
-        if (ParseColor(first) is { } a) stops[0].Color = a;
-        if (ParseColor(last) is { } b) stops[stops.Count - 1].Color = b;
     }
 
     private static void ApplyBrushSwaps(FrameworkElement root, List<(string Key, string ColorHex)> targets, bool animate)
@@ -512,11 +508,13 @@ public sealed record ThemePalette(
     AccentSet Light,
     AccentSet Dark,
     double Hue = 252,
-    double TintStrength = 1.0);
+    double TintStrength = 1.0,
+    // What the picker shows when the accent itself, darkened to stay readable
+    // as text, no longer looks like the colour it is named after.
+    string? Swatch = null);
 
 public sealed record ThemeNeutralSet(
     string Page,
-    string Surface,
     string SurfaceElevated,
     string SubtleSurface,
     string Stroke,
@@ -530,6 +528,6 @@ public sealed record ThemeNeutralSet(
     string Composer,
     string ComposerBorder,
     string Hover,
-    string Background,
-    string Rail,
-    string ChatCanvas);
+    string ChatCanvas,
+    string Selected,
+    string InputFill);
