@@ -284,11 +284,11 @@ public sealed partial class MainWindow
             var engine = LMMEngine.Create(activeProvider);
             var agent = new LmmAgent(engine,
                 $"You are Vantage, a calm, concise {ShellDialect.SystemName} assistant. " +
-                "You are in Chat mode: you cannot see the user's screen and must not operate the PC. " +
+                "You are in Chat mode: you cannot see the user's screen and must not operate the " + ShellDialect.Computer + ". " +
                 "Answer questions and help plan normally. " +
                 (desktopProblem is null
-                    ? "If the user asks you to perform an action on the PC, briefly ask them to enable Act for that instruction. "
-                    : $"If the user asks you to perform an action on the PC, do not attempt it: tell them this, word for word, and then offer how to do it by hand. \"{desktopProblem}\" Write plain text, not Markdown. ") +
+                    ? $"If the user asks you to perform an action on the {ShellDialect.Computer}, briefly ask them to enable Act for that instruction. "
+                    : $"If the user asks you to perform an action on the {ShellDialect.Computer}, do not attempt it: tell them this, word for word, and then offer how to do it by hand. \"{desktopProblem}\" Write plain text, not Markdown. ") +
                 "Never claim an action was performed in Chat mode.");
 
             var history = conversation.Messages

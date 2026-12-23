@@ -20,6 +20,7 @@ public sealed partial class MainWindow
     private const double SidebarExpandedWidth = 264.0;
     private const double SidebarCollapsedWidth = 64.0;
     private const double PaneToggleExpandedMargin = SidebarExpandedWidth - 44.0;
+    private const double PaneToggleCollapsedMargin = 16.0;
 
     private bool _sidebarExpanded = true;
     private readonly System.Diagnostics.Stopwatch _sidebarAnimStopwatch = new();
@@ -270,7 +271,7 @@ public sealed partial class MainWindow
         SidebarColumn.Width = new GridLength(width);
         TitlebarNavBackdrop.Width = width;
 
-        double margin = Math.Clamp(width - 44.0, 16.0, PaneToggleExpandedMargin);
+        double margin = Math.Clamp(width - 44.0, PaneToggleCollapsedMargin, PaneToggleExpandedMargin);
         PaneToggleButton.Margin = new Thickness(margin, 0, 0, 0);
         UpdateTitleBarRegions();
 
@@ -335,7 +336,7 @@ public sealed partial class MainWindow
 
         SidebarColumn.Width = new GridLength(targetWidth);
         TitlebarNavBackdrop.Width = targetWidth;
-        PaneToggleButton.Margin = new Thickness(expanded ? PaneToggleExpandedMargin : 16.0, 0, 0, 0);
+        PaneToggleButton.Margin = new Thickness(expanded ? PaneToggleExpandedMargin : PaneToggleCollapsedMargin, 0, 0, 0);
 
         ToolTipService.SetToolTip(PaneToggleButton, expanded ? "Collapse sidebar" : "Expand sidebar");
 

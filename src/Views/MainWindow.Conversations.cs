@@ -86,7 +86,7 @@ public sealed partial class MainWindow
         _activeConversation = conversation;
         ConversationTitleBlock.Text = conversation?.Title ?? string.Empty;
         ConversationSubtitleBlock.Text = conversation is null
-            ? "Chat or act on your PC"
+            ? $"Chat or act on your {ShellDialect.Computer}"
             : $"{conversation.Messages.Count} {(conversation.Messages.Count == 1 ? "message" : "messages")}  •  stored locally";
         MessagesList.ItemsSource = conversation?.Messages;
         SetEmptyWorkspace(conversation is null || conversation.Messages.Count == 0);

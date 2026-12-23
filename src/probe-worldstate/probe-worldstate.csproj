@@ -57,6 +57,7 @@
     <Compile Include="..\Services\Agent\ScreenshotDiff.cs" Link="ScreenshotDiff.cs" />
     <Compile Include="..\Services\Agent\LlmHedging.cs" Link="LlmHedging.cs" />
     <Compile Include="..\Services\Agent\FactLedger.cs" Link="FactLedger.cs" />
+    <Compile Include="..\Services\Agent\Chord.cs" Link="Chord.cs" />
     <Compile Include="..\Services\Agent\RepeatGuard.cs" Link="RepeatGuard.cs" />
     <Compile Include="..\Services\Agent\PageTextReader.cs" Link="PageTextReader.cs" />
     <Compile Include="..\Common\NativeInterop.cs" Link="NativeInterop.cs" />

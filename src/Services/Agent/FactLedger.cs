@@ -393,9 +393,8 @@ internal static class ClipboardPolicy
             "press_key" or "press_window_key" => action.GetString("combo") ?? string.Empty,
             _ => string.Empty,
         };
-        var keys = chord.ToLowerInvariant().Replace(" ", string.Empty).Replace("control", "ctrl")
-            .Split('+', StringSplitOptions.RemoveEmptyEntries);
-        if (keys.Length == 2 && keys.Contains("ctrl"))
+        var keys = Chord.Parts(chord);
+        if (keys.Count == 2 && keys.Contains("ctrl"))
         {
             if (keys.Contains("c") || keys.Contains("x")) return (false, true);
             if (keys.Contains("v")) return (!oursBefore, oursBefore);

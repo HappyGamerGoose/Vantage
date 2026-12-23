@@ -116,9 +116,9 @@ internal static class IrreversibleStep
                         break;
                     }
                     var combo = string.Join("+", modifiers.Append(leaf));
-                    if (combo == "shift+delete" && (files || mail)) return "delete for good (Shift+Delete)";
-                    if (mail && combo is "ctrl+enter" or "alt+s") return $"send the message ({Pretty(combo)})";
-                    if (chat && typed && combo is "enter" or "ctrl+enter") return $"send the message ({Pretty(combo)})";
+                    if ((files || mail) && ShellDialect.DeletesForGood.Contains(combo)) return $"delete for good ({Chord.Pretty(combo)})";
+                    if (mail && ShellDialect.SendsMessage.Contains(combo)) return $"send the message ({Chord.Pretty(combo)})";
+                    if (chat && typed && combo is "enter" or "ctrl+enter") return $"send the message ({Chord.Pretty(combo)})";
                     // Shift+Enter starts a new line in a chat box; the text is still there.
                     if (combo != "shift+enter") typed = false;
                     break;
@@ -230,9 +230,8 @@ internal static class IrreversibleStep
         }
         var keys = raw
             .SelectMany(part => part == "+" ? new[] { "+" } : part.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            .Select(key => key.ToLowerInvariant() switch
+            .Select(key => ShellDialect.Canonical(key.ToLowerInvariant()) switch
             {
-                "control" => "ctrl",
                 "return" => "enter",
                 "del" => "delete",
                 "menu" or "option" => "alt",
@@ -248,7 +247,4 @@ internal static class IrreversibleStep
 
     private static bool IsPaste(List<string> modifiers, string leaf) =>
         (leaf == "v" && modifiers.SequenceEqual(new[] { "ctrl" })) || (leaf == "insert" && modifiers.SequenceEqual(new[] { "shift" }));
-
-    private static string Pretty(string combo) =>
-        string.Join("+", combo.Split('+').Select(key => key.Length == 1 ? key.ToUpperInvariant() : char.ToUpperInvariant(key[0]) + key[1..]));
 }

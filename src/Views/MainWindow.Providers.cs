@@ -337,7 +337,7 @@ public sealed partial class MainWindow
         };
         var keyBox = new PasswordBox
         {
-            PlaceholderText = "Paste your API key (stays on this PC)",
+            PlaceholderText = $"Paste your API key (stays on this {ShellDialect.Computer})",
             Header = ProviderCardRenderer.FieldLabel("API key", secondaryTextBrush),
         };
 
@@ -562,10 +562,11 @@ public sealed partial class MainWindow
 
     private void AddKeyboardAccelerators()
     {
-        AddKeyboardAccelerator(VirtualKey.N, VirtualKeyModifiers.Control, NewChatAccelerator_Invoked);
-        AddKeyboardAccelerator(VirtualKey.K, VirtualKeyModifiers.Control, SearchAccelerator_Invoked);
-        AddKeyboardAccelerator(VirtualKey.L, VirtualKeyModifiers.Control, InputAccelerator_Invoked);
-        AddKeyboardAccelerator(VirtualKey.B, VirtualKeyModifiers.Control, SidebarToggleAccelerator_Invoked);
+        const VirtualKeyModifiers main = VirtualKeyModifiers.Control;
+        AddKeyboardAccelerator(VirtualKey.N, main, NewChatAccelerator_Invoked);
+        AddKeyboardAccelerator(VirtualKey.K, main, SearchAccelerator_Invoked);
+        AddKeyboardAccelerator(VirtualKey.L, main, InputAccelerator_Invoked);
+        AddKeyboardAccelerator(VirtualKey.B, main, SidebarToggleAccelerator_Invoked);
         AddKeyboardAccelerator(VirtualKey.Escape, VirtualKeyModifiers.None, EscapeAccelerator_Invoked);
     }
 

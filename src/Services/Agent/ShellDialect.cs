@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Vantage — Services/Agent/ShellDialect.cs
 //
-// What the shared agent code needs to know about this system's shell and desktop.
+// What the agent needs to know about this system's shell and desktop.
 
 using System.Text.RegularExpressions;
 
@@ -14,6 +14,9 @@ internal static class ShellDialect
 
     /// <summary>What to call the system.</summary>
     public const string SystemName = "Windows";
+
+    /// <summary>What to call the computer.</summary>
+    public const string Computer = "PC";
 
     /// <summary>Why no desktop task can run in this session, for the user, or null when one can.</summary>
     public static string? DesktopProblem() => null;
@@ -46,8 +49,23 @@ internal static class ShellDialect
 
     public static readonly string[] BrowserProcesses = { "msedge", "chrome", "firefox", "brave", "opera", "vivaldi" };
 
+    /// <summary>The key that copies, pastes and saves, as a step names it and as the user knows it.</summary>
+    public const string MainKey = "ctrl";
+    public const string MainKeyName = "Ctrl";
+
+    /// <summary>A key, lowercased, by the name the shared code knows it by.</summary>
+    public static string Canonical(string key) => key == "control" ? "ctrl" : key;
+
+    /// <summary>Shortcuts that delete without the Recycle Bin, and that send a message being written.</summary>
+    public static readonly HashSet<string> DeletesForGood = new(StringComparer.Ordinal) { "shift+delete" };
+    public static readonly HashSet<string> SendsMessage = new(StringComparer.Ordinal) { "ctrl+enter", "alt+s" };
+
+    /// <summary>True for a shortcut that runs the line a shell holds, as Enter does.</summary>
+    public static bool PressesEnter(InputTarget target, IReadOnlySet<string> held, string leaf) =>
+        target == InputTarget.Shell && held.Count == 1 && held.Contains("ctrl") && leaf is "j" or "m";
+
     /// <summary>The window a shortcut opens, where it differs from the ones ActionWalk knows.</summary>
-    public static InputTarget? WindowFor(bool ctrl, bool alt, bool win, bool shift, string leaf) => null;
+    public static InputTarget? WindowFor(IReadOnlySet<string> held, string leaf) => null;
 
     /// <summary>What starts a command's result line and its output note.</summary>
     public const string ResultPrefix = "pwsh";

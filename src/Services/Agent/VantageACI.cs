@@ -612,7 +612,7 @@ public sealed class VantageACI
         _addressBarFocused = false;
         if (inOwnTab)
         {
-            WindowsAppManager.PressKey("ctrl+t");
+            WindowsAppManager.PressKey(ShellDialect.MainKey + "+t");
             await Task.Delay(NewTabFocusDelayMs, ct);
         }
         if (intoAddressBar) _tabs.OnAddressUsed();
@@ -685,14 +685,15 @@ public sealed class VantageACI
 
     private static async Task ClearFocusedFieldAsync()
     {
-        WindowsAutomationService.KeyDown(Windows.System.VirtualKey.Control);
+        var held = MapVirtualKey(ShellDialect.MainKey);
+        WindowsAutomationService.KeyDown(held);
         try
         {
             WindowsAutomationService.SendKey(Windows.System.VirtualKey.A);
         }
         finally
         {
-            WindowsAutomationService.KeyUp(Windows.System.VirtualKey.Control);
+            WindowsAutomationService.KeyUp(held);
         }
         WindowsAutomationService.SendKey(Windows.System.VirtualKey.Back);
         await Task.Yield();
@@ -723,7 +724,7 @@ public sealed class VantageACI
     {
         var keys = action.GetStringList("keys");
         if (keys.Count == 0) return new ActionResult(ActionOutcome.Failed, "key requires non-empty `keys` list");
-        if (ShortcutShouldOpenNewTab(string.Join("+", keys))) keys = new List<string> { "ctrl", "t" };
+        if (ShortcutShouldOpenNewTab(string.Join("+", keys))) keys = new List<string> { ShellDialect.MainKey, "t" };
 
         // Parse: modifiers first, leaf last
         var modifiers = new List<Windows.System.VirtualKey>();
@@ -1318,8 +1319,8 @@ public sealed class VantageACI
     {
         "ctrl"  or "control" => Windows.System.VirtualKey.Control,
         "shift"              => Windows.System.VirtualKey.Shift,
-        "alt"   or "menu"    => Windows.System.VirtualKey.Menu,
-        "win"   or "super"   or "windows" or "meta" => Windows.System.VirtualKey.LeftWindows,
+        "alt"   or "menu"    or "option" => Windows.System.VirtualKey.Menu,
+        "win"   or "super"   or "windows" or "meta" or "cmd" or "command" => Windows.System.VirtualKey.LeftWindows,
         "return" or "enter"  => Windows.System.VirtualKey.Enter,
         "tab"                => Windows.System.VirtualKey.Tab,
         "escape" or "esc"    => Windows.System.VirtualKey.Escape,
@@ -1451,7 +1452,7 @@ public sealed class VantageACI
             return new ActionResult(ActionOutcome.Failed, "type_text requires non-empty `text`");
         if (_addressBarFocused && ClaimNewTab())
         {
-            WindowsAppManager.PressKey("ctrl+t");
+            WindowsAppManager.PressKey(ShellDialect.MainKey + "+t");
             await Task.Delay(NewTabFocusDelayMs, ct);
         }
         if (_addressBarFocused) _tabs.OnAddressUsed();
@@ -1478,9 +1479,9 @@ public sealed class VantageACI
 
         var combo = action.GetString("combo");
         if (string.IsNullOrWhiteSpace(combo))
-            return new ActionResult(ActionOutcome.Failed, "press_key requires `combo` like \"ctrl+s\" or \"Return\"");
-        if (ShortcutShouldOpenNewTab(combo)) combo = "ctrl+t";
-        var savedBefore = combo.Replace(" ", string.Empty).Equals("ctrl+s", StringComparison.OrdinalIgnoreCase)
+            return new ActionResult(ActionOutcome.Failed, "press_key requires `combo` like \"" + ShellDialect.MainKey + "+s\" or \"Return\"");
+        if (ShortcutShouldOpenNewTab(combo)) combo = ShellDialect.MainKey + "+t";
+        var savedBefore = Chord.Parts(combo).SequenceEqual(new[] { "ctrl", "s" })
             ? SavedFileTitle.SavedName(ForegroundWindowProbe.Read().Title)
             : null;
         var ok = WindowsAppManager.PressKey(combo);
@@ -1489,7 +1490,7 @@ public sealed class VantageACI
             // Pressing it again looked to the model like a Save As that had not opened yet.
             return new ActionResult(ActionOutcome.Success,
                 $"pressed {combo}, but {savedBefore} has no unsaved changes, so nothing happened and no dialog opens. " +
-                "To save under a new name press ctrl+shift+s; for a new document press ctrl+n.");
+                $"To save under a new name press {ShellDialect.MainKey}+shift+s; for a new document press {ShellDialect.MainKey}+n.");
         }
         return new ActionResult(ok ? ActionOutcome.Success : ActionOutcome.Failed,
             ok ? $"pressed {combo}" : $"press_key failed for '{combo}' (unknown token or SendInput rejected)");

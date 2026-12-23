@@ -309,11 +309,16 @@ internal static class ActionWalk
             if (keys.Count == 0) return;
             var leaf = keys[^1];
             var mods = keys.Take(keys.Count - 1).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var ctrl = mods.Contains("ctrl") || mods.Contains("control");
+            var ctrl = mods.Contains("ctrl");
             var alt = mods.Contains("alt");
             var win = mods.Contains("win") || mods.Contains("windows") || mods.Contains("meta") || mods.Contains("cmd") || mods.Contains("super") || mods.Contains("lwin");
 
-            if (ShellDialect.WindowFor(ctrl, alt, win, mods.Contains("shift"), leaf) is { } opened)
+            if (ShellDialect.PressesEnter(target, mods, leaf))
+            {
+                Enter();
+                return;
+            }
+            if (ShellDialect.WindowFor(mods, leaf) is { } opened)
             {
                 MoveTo(opened);
                 return;
@@ -355,7 +360,8 @@ internal static class ActionWalk
                 clipboardTainted = true;
                 return;
             }
-            if (ctrl || alt) return;
+            // "control" is a key of its own only where another one copies and pastes.
+            if (ctrl || alt || mods.Contains("control")) return;
             switch (leaf)
             {
                 case "enter" or "return":
@@ -385,11 +391,11 @@ internal static class ActionWalk
         if (keys.Count < 2) return false;
         var leaf = keys[^1];
         var mods = keys.Take(keys.Count - 1).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return (leaf == "v" && (mods.Contains("ctrl") || mods.Contains("control")))
+        return (leaf == "v" && mods.Contains("ctrl"))
                || (leaf is "insert" or "ins" && mods.Contains("shift"));
     }
 
-    // The keys of a key, press_key or press_window_key step, lowercased.
+    // The keys of a key, press_key or press_window_key step, lowercased and by the names Chord explains.
     private static List<string> Keys(AgentAction step)
     {
         var raw = step.GetStringList("keys");
@@ -403,7 +409,7 @@ internal static class ActionWalk
         {
             if (part == "+") { keys.Add("+"); continue; }
             keys.AddRange(part.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Select(key => key.Length == 1 ? key : key.ToLowerInvariant()));
+                .Select(key => key.Length == 1 ? key : ShellDialect.Canonical(key.ToLowerInvariant())));
         }
         return keys;
     }

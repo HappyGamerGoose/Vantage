@@ -460,7 +460,8 @@ public sealed class Worker
         // The agent no longer needs to spend a turn calling list_apps /
         // list_processes / frontmost_app — that information is already here.
         var worldSw = Stopwatch.StartNew();
-        var worldState = WorldStateProbe.Capture();
+        // Not on the interface's own thread, which would stand still meanwhile.
+        var worldState = await Task.Run(WorldStateProbe.Capture, ct);
         worldSw.Stop();
         CommonUtils.LogDiagnostic("world-state-elapsed-ms",
             $"turn={_turnCount + 1} elapsed={worldSw.ElapsedMilliseconds}");
@@ -827,7 +828,7 @@ public sealed class Worker
         {
             var finishedRefusal =
                 $"NOT DONE: nothing was typed. This window holds {finishedFile}, which you already saved and finished, so typing here would change it. " +
-                "For the next file press ctrl+n for a new document first, then type and save it under its own name. " +
+                $"For the next file press {ShellDialect.MainKey}+n for a new document first, then type and save it under its own name. " +
                 $"If you really mean to change {finishedFile}, send the same action again.";
             HoldAction(finishedRefusal);
             CommonUtils.LogDiagnostic("worker-finished-file-held", $"turn={_turnCount + 1} file={finishedFile}");
@@ -861,7 +862,7 @@ public sealed class Worker
         {
             const string notepadRefusal =
                 $"NOT DONE: nothing was run. The task says to use {ShellDialect.TextEditor}, so every file is written in {ShellDialect.TextEditor}, not with {ShellDialect.Action}. " +
-                $"Launch {ShellDialect.TextEditorCommand}, type the text with type_text, press ctrl+s and type the whole path in the File name box; for each further file press ctrl+n first. " +
+                $"Launch {ShellDialect.TextEditorCommand}, type the text with type_text, press {ShellDialect.MainKey}+s and type the whole path in the File name box; for each further file press {ShellDialect.MainKey}+n first. " +
                 $"{ShellDialect.Action} may still create folders, compress, read files and work out values, as long as it writes no file.";
             CommonUtils.LogDiagnostic("worker-powershell-write-held", $"turn={_turnCount + 1}");
             HoldAction(notepadRefusal);
@@ -892,7 +893,7 @@ public sealed class Worker
         // task almost never needs it, and a steered model needs no risky command for it.
         if (OutboundData.Find(action, stepContext, _goal, _sentToSites) is { } carried)
         {
-            var outboundRefusal = $"NOT DONE: nothing was opened or sent. That web address carries {carried}, which would send data from this PC. " +
+            var outboundRefusal = $"NOT DONE: nothing was opened or sent. That web address carries {carried}, which would send data from this {ShellDialect.Computer}. " +
                                   "Open addresses without data in them; if the task really needs to send data somewhere, list it in not_done.";
             CommonUtils.LogDiagnostic("worker-outbound-blocked", $"turn={_turnCount + 1} carries=\"{carried}\"");
             HoldAction(outboundRefusal);
@@ -1013,9 +1014,9 @@ public sealed class Worker
         var clipboard = ClipboardPolicy.Evaluate(action, _clipboardIsOurs);
         if (clipboard.PastesForeignContent && !ClipboardPolicy.GoalAllowsUserClipboard(_goal))
         {
-            const string refusal =
+            var refusal =
                 "NOT DONE: nothing was pasted. The clipboard holds something this run did not put there, which may be private. " +
-                "Type the text instead, or copy it first with `vantage_set_clipboard` or Ctrl+C. If your last clipboard action was refused, the clipboard did not change.";
+                $"Type the text instead, or copy it first with `vantage_set_clipboard` or {Chord.Pretty("ctrl+c")}. If your last clipboard action was refused, the clipboard did not change.";
             HoldAction(refusal);
             CommonUtils.LogDiagnostic("worker-paste-blocked", $"turn={_turnCount}");
             return new ActionResult(ActionOutcome.Success, refusal);

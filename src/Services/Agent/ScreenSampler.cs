@@ -189,11 +189,8 @@ internal static class BrowserPolicy
 
     public static bool IsAddressBarShortcut(string? chord)
     {
-        var parts = (chord ?? string.Empty).ToLowerInvariant()
-            .Replace(" ", string.Empty)
-            .Replace("control", "ctrl")
-            .Split('+', StringSplitOptions.RemoveEmptyEntries);
-        return parts.Length switch
+        var parts = Chord.Parts(chord);
+        return parts.Count switch
         {
             1 => parts[0] == "f6",
             2 => (parts.Contains("ctrl") && parts.Contains("l")) || (parts.Contains("alt") && parts.Contains("d")),
@@ -203,11 +200,8 @@ internal static class BrowserPolicy
 
     public static bool IsNewTabShortcut(string? chord)
     {
-        var parts = (chord ?? string.Empty).ToLowerInvariant()
-            .Replace(" ", string.Empty)
-            .Replace("control", "ctrl")
-            .Split('+', StringSplitOptions.RemoveEmptyEntries);
-        return parts.Length == 2 && parts.Contains("ctrl") && parts.Contains("t");
+        var parts = Chord.Parts(chord);
+        return parts.Count == 2 && parts.Contains("ctrl") && parts.Contains("t");
     }
 }
 
