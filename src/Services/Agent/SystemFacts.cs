@@ -70,6 +70,24 @@ internal static class SystemFacts
         return (list.Count, list);
     }
 
+    /// <summary>
+    /// Where the program with this plain name is, by its Start menu shortcut.
+    /// Only the program's own file name counts, not the shortcut's title, so
+    /// what starts is what the safety checks judged. Null when nothing matches,
+    /// or when two programs share the name, as every Update.exe does.
+    /// </summary>
+    internal static string? InstalledPath(string name, IEnumerable<InstalledAppInfo> apps)
+    {
+        var file = name.Trim().Trim('"');
+        if (file.Length == 0 || file.IndexOfAny(['\\', '/', ':']) >= 0) return null;
+        if (!file.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) file += ".exe";
+        var paths = apps.Select(app => app.ExecutablePath)
+            .Where(path => path is not null && Path.GetFileName(path).Equals(file, StringComparison.OrdinalIgnoreCase) && File.Exists(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(2).ToList();
+        return paths.Count == 1 ? paths[0] : null;
+    }
+
     private static string? SafeResolveShortcut(string lnkPath)
     {
         try

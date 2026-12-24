@@ -17,6 +17,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Vantage.Common;
+using Vantage.Services.Agent;
 
 namespace Vantage.Services;
 
@@ -204,23 +205,41 @@ public static class WindowsAppManager
                 var args = trimmed.Substring(spaceIdx + 1).Trim();
                 try
                 {
-                    Process.Start(new ProcessStartInfo { FileName = file, Arguments = args, UseShellExecute = true });
+                    StartByName(file, args);
                     return true;
                 }
                 catch { /* fall back to direct start below */ }
             }
 
-            var psi = new ProcessStartInfo
-            {
-                FileName = executable,
-                UseShellExecute = true
-            };
-            Process.Start(psi);
+            StartByName(executable, string.Empty);
             return true;
         }
         catch
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Starts a program the way the Run box does. Windows finds a plain name
+    /// such as chrome through App Paths in the registry, and that entry can be
+    /// out of date: after a user folder was renamed it still named the old one,
+    /// so every launch of Chrome failed although its shortcut worked. When
+    /// Windows does not find the program, its Start menu shortcut is used.
+    /// </summary>
+    private static void StartByName(string file, string arguments)
+    {
+        const int FileNotFound = 2, PathNotFound = 3;
+        try
+        {
+            Process.Start(new ProcessStartInfo { FileName = file, Arguments = arguments, UseShellExecute = true });
+        }
+        // Any other error, such as a declined administrator prompt, stands.
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode is FileNotFound or PathNotFound)
+        {
+            if (SystemFacts.InstalledPath(file, SystemFacts.InstalledApps().Apps) is not { } path) throw;
+            CommonUtils.LogDiagnostic("launch-from-start-menu", $"name={file} path={path}");
+            Process.Start(new ProcessStartInfo { FileName = path, Arguments = arguments, UseShellExecute = true });
         }
     }
 

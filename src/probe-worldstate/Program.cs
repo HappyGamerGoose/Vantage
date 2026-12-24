@@ -241,8 +241,45 @@ if (args.Contains("--launch-match-self-test", StringComparer.OrdinalIgnoreCase))
             "notepad"),
     };
     var valid = cases.All(value => value);
+
+    // A program Windows cannot find by name is looked up among the Start menu
+    // shortcuts, by its own file name and only when there is no doubt.
+    var folder = Directory.CreateTempSubdirectory("vantage-launch-").FullName;
+    string Program(string app, string file)
+    {
+        var path = Path.Combine(Directory.CreateDirectory(Path.Combine(folder, app)).FullName, file);
+        File.WriteAllText(path, "");
+        return path;
+    }
+    var chrome = Program("Chrome", "chrome.exe");
+    var installed = new List<InstalledAppInfo>
+    {
+        new("Google Chrome", chrome), new("Chrome again", chrome.ToUpperInvariant()),
+        new("Gone", Path.Combine(folder, "gone.exe")), new("Store app", null),
+        new("Chat", Program("Chat", "Update.exe")), new("Music", Program("Music", "Update.exe")),
+        new("Notes", Program("Other", "cmd.exe")),
+    };
+    string? Found(string name) => SystemFacts.InstalledPath(name, installed);
+    var foundOk = Found("chrome") == chrome && Found("Chrome.EXE") == chrome && Found(" \"chrome\" ") == chrome
+        && Found("gone") is null && Found("update") is null && Found("chrom") is null && Found("") is null
+        // The title of a shortcut is not enough: "Notes" here would start a command prompt.
+        && Found("Notes") is null && Found("Google Chrome") is null
+        && Found(@"C:\old\chrome.exe") is null && Found("https://chrome.exe") is null;
+    Directory.Delete(folder, recursive: true);
+
     Console.WriteLine($"LaunchTargetMatchingValid={valid} Cases={cases.Length}");
-    Environment.ExitCode = valid ? 0 : 1;
+    Console.WriteLine($"StartMenuLookupValid={foundOk}");
+    Environment.ExitCode = valid && foundOk ? 0 : 1;
+    return;
+}
+
+// For a person at the PC: probe-worldstate --launch "chrome --no-startup-window"
+if (args.Length == 2 && args[0].Equals("--launch", StringComparison.OrdinalIgnoreCase))
+{
+    var watch = System.Diagnostics.Stopwatch.StartNew();
+    var started = WindowsAppManager.LaunchApp(args[1]);
+    Console.WriteLine($"Started={started} after {watch.ElapsedMilliseconds} ms: {args[1]}");
+    Environment.ExitCode = started ? 0 : 1;
     return;
 }
 
