@@ -72,7 +72,8 @@ public abstract class LMMEngine
                      "Long-horizon runs pile up base64 image attachments in the message history; " +
                      "LmmAgent.GetResponseAsync now compacts older images automatically, but the " +
                      "current conversation was already over budget. Try a shorter task or restart the agent.",
-            body: $"payload-size={body.Length} bytes limit={MaxBodyBytes} bytes");
+            body: $"payload-size={body.Length} bytes limit={MaxBodyBytes} bytes",
+            fromProvider: false);
     }
 
     /// <summary>
@@ -224,7 +225,7 @@ public sealed class AnthropicEngine : LMMEngine
                 }
                 throw new LmmProviderException(status, resp.ReasonPhrase ?? "error",
                     LmmErrorClassifier.Describe(bodyText, Model) ?? $"HTTP {status} from Anthropic",
-                    bodyText);
+                    bodyText, RateLimitParser.RetryAfterHeader(resp));
             }
 
             using var doc = ParseReply(bodyText, "Anthropic");
@@ -270,7 +271,8 @@ public sealed class AnthropicEngine : LMMEngine
                 reason: "request-timeout",
                 message: $"The provider did not respond within {_http.Timeout.TotalSeconds:F0} seconds. " +
                          "Check the provider endpoint or switch models, then try again.",
-                body: ex.Message);
+                body: ex.Message,
+                fromProvider: false);
         }
     }
 
@@ -528,7 +530,7 @@ public sealed class OpenAICompatEngine : LMMEngine
                 // downstream code can react rather than treat it as a fault.
                 throw new LmmProviderException(status, resp.ReasonPhrase ?? "error",
                     LmmErrorClassifier.Describe(bodyText, Model) ?? $"HTTP {status} from {BaseUrl}",
-                    bodyText);
+                    bodyText, RateLimitParser.RetryAfterHeader(resp));
             }
 
             using var doc = ParseReply(bodyText, BaseUrl);
@@ -590,7 +592,8 @@ public sealed class OpenAICompatEngine : LMMEngine
                 reason: "request-timeout",
                 message: $"The provider did not respond within {_http.Timeout.TotalSeconds:F0} seconds. " +
                          "Check the provider endpoint or switch models, then try again.",
-                body: ex.Message);
+                body: ex.Message,
+                fromProvider: false);
         }
     }
 

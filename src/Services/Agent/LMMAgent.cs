@@ -82,6 +82,9 @@ public sealed class LmmAgent
         });
     }
 
+    /// <summary>The next request carries at least one image.</summary>
+    public bool HasImages => Messages.Any(HasImageBlock);
+
     /// <summary>Removes every image from the history, for a model that turned out to take none.</summary>
     public void DropImages()
     {

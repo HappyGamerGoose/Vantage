@@ -270,18 +270,25 @@ public static class CommonUtils
     /// Call the LLM with intelligent retry handling. 429 / TPM rate-limit
     /// errors are treated specially: the engine extracts the suggested wait
     /// (from the response body or Retry-After header) and we sleep that long
-    /// before the next attempt, capped at 60s. Other transient errors get
-    /// a short 1s backoff. Returns the empty string if all attempts fail.
+    /// before the next attempt, capped at 60s. A temporary server error (a
+    /// 503, say) is asked again up to <paramref name="serverErrorRetries"/>
+    /// times with growing pauses, counted apart from the other attempts. Other
+    /// transient errors get a short 1s backoff. Returns the empty string when
+    /// the model answered with nothing, and throws when no attempt worked.
     /// </summary>
     public static async Task<string> CallLlmSafeAsync(
         LmmAgent agent, double temperature = 0.0, int maxNewTokens = 4096,
-        int maxRetries = 8, CancellationToken ct = default)
+        int maxRetries = 8, int serverErrorRetries = 4, CancellationToken ct = default)
     {
         string lastPlan = "";
+        Exception? lastError = null;
         var attemptsMade = 0;
+        var serverErrors = 0;
+        long? serverTroubleSince = null;
         for (var attempt = 1; attempt <= maxRetries; attempt++)
         {
-            attemptsMade = attempt;
+            attemptsMade++;
+            var attemptStarted = Environment.TickCount64;
             try
             {
                 var resp = await agent.GetResponseAsync(temperature, maxNewTokens, ct);
@@ -331,9 +338,29 @@ public static class CommonUtils
                     continue;
                 }
 
+                // An overloaded or restarting server is usually back within
+                // seconds. One 503 on the first step used to end the whole run.
+                // Slow failures, such as a gateway that times out, stop at a
+                // minute so the user is not left waiting on them.
+                // Once is enough when only the picture is the trouble: the run
+                // can go on without it, and that outage lasted days.
+                serverTroubleSince ??= attemptStarted;
+                var retries = pex.PictureScreeningDown && agent.HasImages ? Math.Min(serverErrorRetries, 1) : serverErrorRetries;
+                if (pex.IsTemporary && serverErrors < retries
+                    && Environment.TickCount64 - serverTroubleSince < ServerErrorPatienceMs)
+                {
+                    var pause = ServerErrorPause(++serverErrors, pex.RetryAfterSeconds);
+                    LogDiagnostic("llm-server-error-retry",
+                        $"retry={serverErrors}/{retries} status={pex.HttpStatus} wait={pause.TotalSeconds:F0}s error={Truncate(pex.Message, 160)}");
+                    await Task.Delay(pause, ct);
+                    attempt--;
+                    continue;
+                }
+
                 // Terminal-ish provider error (e.g. Groq's "invalid format"
                 // 4xx). Don't loop — same payload won't suddenly succeed.
                 lastPlan = pex.Message;
+                lastError = pex;
                 LogDiagnostic("llm-call-provider-error",
                     $"status={pex.HttpStatus} error={Truncate(pex.Message, 240)}");
                 break;
@@ -341,6 +368,7 @@ public static class CommonUtils
             catch (Exception ex)
             {
                 lastPlan = ex.Message;
+                lastError = ex;
                 if (attempt >= maxRetries) break;
                 await Task.Delay(1000, ct);
             }
@@ -349,11 +377,20 @@ public static class CommonUtils
             LogDiagnostic("llm-call-exhausted", $"attempts={attemptsMade} last_error={lastPlan}");
         // If we stopped because of a terminal provider error, bubble its
         // message up so the UI gets a clean, single-line explanation
-        // instead of an empty plan that triggers another retry.
+        // instead of an empty plan that triggers another retry. It goes on as
+        // it came: rebuilt with status 0, a 503 was shown as "no HTTP response".
         if (!string.IsNullOrEmpty(lastPlan))
-            throw new LmmProviderException(0, "exhausted", lastPlan, lastPlan);
+            throw lastError as LmmProviderException
+                ?? new LmmProviderException(0, "exhausted", lastPlan, lastPlan, inner: lastError);
         return "";
     }
+
+    /// <summary>How long after the first server error a call may still be tried again.</summary>
+    private const long ServerErrorPatienceMs = 60_000;
+
+    /// <summary>1, 2, 4, then 8 seconds, or longer when the provider asks for it, up to 30.</summary>
+    internal static TimeSpan ServerErrorPause(int retry, double? retryAfterSeconds) =>
+        TimeSpan.FromSeconds(Math.Min(Math.Max(Math.Pow(2, Math.Clamp(retry, 1, 4) - 1), retryAfterSeconds ?? 0), 30));
 }
 
 /// <summary>
@@ -453,17 +490,20 @@ internal static class RateLimitParser
     /// </summary>
     public static double ExtractRetryAfter(HttpResponseMessage resp, string body)
     {
-        if (resp.Headers.TryGetValues("Retry-After", out var values))
-        {
-            var first = values.FirstOrDefault();
-            if (first is not null && double.TryParse(first, out var sec) && sec > 0)
-                return sec;
-        }
+        if (RetryAfterHeader(resp) is { } asked) return asked;
         var m = GroqRetryRegex.Match(body);
         if (m.Success && double.TryParse(m.Groups[1].Value, out var w) && w > 0)
             return w;
         return 5.0;
     }
+
+    /// <summary>The seconds in the Retry-After header, or null without a usable one.</summary>
+    public static double? RetryAfterHeader(HttpResponseMessage resp) =>
+        resp.Headers.TryGetValues("Retry-After", out var values)
+        && double.TryParse(values.FirstOrDefault(), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var seconds)
+        && double.IsFinite(seconds) && seconds > 0
+            ? seconds : null;
 }
 
 /// <summary>
@@ -476,13 +516,49 @@ public sealed class LmmProviderException : Exception
 {
     public int HttpStatus { get; }
     public string RawBody { get; }
+    /// <summary>The wait the provider asked for, when it named one.</summary>
+    public double? RetryAfterSeconds { get; }
+    /// <summary>
+    /// The status came from the provider. False when Vantage set it itself, for
+    /// a request that timed out or was too large to send.
+    /// </summary>
+    public bool FromProvider { get; }
 
-    public LmmProviderException(int status, string reason, string message, string body)
-        : base(message)
+    public LmmProviderException(int status, string reason, string message, string body,
+        double? retryAfterSeconds = null, bool fromProvider = true, Exception? inner = null)
+        : base(message, inner)
     {
         HttpStatus = status;
         RawBody = body;
+        RetryAfterSeconds = retryAfterSeconds;
+        FromProvider = fromProvider && status > 0;
     }
+
+    /// <summary>
+    /// The server failed at something that usually passes, so the same request
+    /// may work in a moment. 520 to 524 are Cloudflare's. Some servers also
+    /// answer 500 to a picture they cannot read, which no wait will change.
+    /// </summary>
+    public bool IsTemporary =>
+        FromProvider
+        && HttpStatus is 408 or 500 or 502 or 503 or 504 or (>= 520 and <= 524)
+        && !LmmErrorClassifier.RejectsImages(Message);
+
+    /// <summary>
+    /// The provider cannot run its safety check, which Nvidia needs before it
+    /// takes a picture. From 19 December 2026 its free models answered 503 to
+    /// every request with a screenshot for days, and still took text.
+    /// </summary>
+    public bool PictureScreeningDown =>
+        FromProvider && HttpStatus == 503
+        && Message.Contains("safety screening", StringComparison.OrdinalIgnoreCase)
+        && Message.Contains("unavailable", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>What to show for the status, or null when the message already says it all.</summary>
+    public string? StatusLabel =>
+        FromProvider ? (Message.StartsWith($"HTTP {HttpStatus}", StringComparison.Ordinal) ? null : $"HTTP {HttpStatus}")
+        : HttpStatus > 0 || InnerException is HttpRequestException or IOException ? "no HTTP response"
+        : null;
 }
 
 /// <summary>
@@ -504,10 +580,12 @@ internal static class LmmErrorClassifier
             if (root.ValueKind == JsonValueKind.Array && root.GetArrayLength() > 0) root = root[0];
             if (root.ValueKind != JsonValueKind.Object) return null;
             // OpenAI and Anthropic: { "error": { "message": ... } }
-            if (root.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.Object &&
-                err.TryGetProperty("message", out var msg) && TextOf(msg) is { } errorText)
+            if (root.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.Object)
             {
-                return errorText;
+                var errorText = err.TryGetProperty("message", out var msg) ? TextOf(msg) : null;
+                if (errorText is null || errorText.Equals("Provider returned error", StringComparison.OrdinalIgnoreCase))
+                    errorText = UpstreamReason(err) ?? errorText;
+                if (errorText is not null) return errorText;
             }
             // Older shape: top-level "message"; FastAPI servers: top-level "detail".
             foreach (var field in new[] { "message", "detail" })
@@ -517,6 +595,29 @@ internal static class LmmErrorClassifier
         }
         catch { /* not JSON */ }
         return null;
+    }
+
+    // OpenRouter passes on another company's error as "Provider returned error"
+    // and keeps what that company said in metadata.raw, often JSON in a string.
+    private static string? UpstreamReason(JsonElement error)
+    {
+        if (!error.TryGetProperty("metadata", out var metadata) || metadata.ValueKind != JsonValueKind.Object
+            || !metadata.TryGetProperty("raw", out var raw)) return null;
+        var text = raw.ValueKind switch
+        {
+            JsonValueKind.String => raw.GetString() ?? "",
+            JsonValueKind.Object or JsonValueKind.Array => raw.GetRawText(),
+            _ => "",
+        };
+        var reason = ExtractMessage(text);
+        // Plain words are shown as they are; a web page or unknown JSON is not.
+        if (reason is null && text.TrimStart() is { Length: > 0 } plain && plain[0] is not ('<' or '{' or '[')) reason = plain;
+        if (string.IsNullOrWhiteSpace(reason)) return null;
+        reason = string.Join(' ', reason.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (reason.Length > 300) reason = reason[..300] + "…";
+        return metadata.TryGetProperty("provider_name", out var name) && TextOf(name) is { } company
+            ? $"{company} reported: {reason}"
+            : reason;
     }
 
     // A message is usually a string, but some servers send a list of validation

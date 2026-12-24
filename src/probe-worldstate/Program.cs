@@ -2343,6 +2343,134 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
+if (args.Contains("--provider-error-self-test", StringComparer.OrdinalIgnoreCase))
+{
+    // A provider that is down for a moment. One 503 on the first step ended a
+    // run on 24 December, and was shown as "no HTTP response".
+    var port = 19000 + Random.Shared.Next(1000);
+    var prefix = $"http://127.0.0.1:{port}/";
+    using var listener = new System.Net.HttpListener();
+    listener.Prefixes.Add(prefix);
+    listener.Start();
+    var requests = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+    // What OpenRouter sent, word for word but for the account id.
+    const string upstream503 = """{"error":{"message":"Provider returned error","code":503,"metadata":{"raw":"{\"error\":{\"message\":\"content safety screening is temporarily unavailable\"}}","provider_name":"Nvidia","is_byok":false}},"user_id":"user_x"}""";
+    const string answer = """{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}""";
+    var serverTask = Task.Run(async () =>
+    {
+        while (listener.IsListening)
+        {
+            System.Net.HttpListenerContext ctx;
+            try { ctx = await listener.GetContextAsync(); } catch { break; }
+            string raw;
+            using (var reader = new StreamReader(ctx.Request.InputStream)) raw = await reader.ReadToEndAsync();
+            var model = JsonNode.Parse(raw)!["model"]!.GetValue<string>();
+            var count = requests.AddOrUpdate(model, 1, (_, before) => before + 1);
+            var (status, reply) = model switch
+            {
+                "down-once" or "asks-to-wait" => count == 1 ? (503, upstream503) : (200, answer),
+                "gateway-twice" => count <= 2 ? (502, "<html><body>Bad gateway</body></html>") : (200, answer),
+                "wrong-key" => (401, """{"error":{"message":"Invalid API key"}}"""),
+                // llama.cpp answers 500 to a picture that the model cannot read.
+                "no-pictures" => (500, """{"error":{"code":500,"message":"image input is not supported","type":"server_error"}}"""),
+                _ => (503, upstream503),
+            };
+            if (model == "asks-to-wait" && status == 503) ctx.Response.Headers["Retry-After"] = "3";
+            var bytes = Encoding.UTF8.GetBytes(reply);
+            ctx.Response.StatusCode = status;
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+            ctx.Response.Close();
+        }
+    });
+
+    async Task<(string Text, Exception? Error, int Requests, double Seconds)> Ask(string model, int retries = 4, string? baseUrl = null, bool picture = false, CancellationToken ct = default)
+    {
+        var agent = new LmmAgent(LMMEngine.Create(new Vantage.Models.Provider
+        {
+            Name = "mock", BaseUrl = baseUrl ?? prefix + "v1", ApiKey = "test", DefaultModel = model
+        }), "Reply with one word.");
+        if (picture) agent.AddImageMessage("go on", new[] { "/9j/4AAQSkZJRg==" }, role: "user");
+        else agent.AddTextMessage("go on", role: "user");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var text = "";
+        Exception? error = null;
+        try { text = await CommonUtils.CallLlmSafeAsync(agent, maxNewTokens: 64, maxRetries: 1, serverErrorRetries: retries, ct: ct); }
+        catch (Exception ex) { error = ex; }
+        return (text, error, requests.GetValueOrDefault(model), watch.Elapsed.TotalSeconds);
+    }
+
+    // The run's own Stop button, pressed during the first pause.
+    using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+    var calls = await Task.WhenAll(
+        Ask("down-once"), Ask("gateway-twice"), Ask("asks-to-wait"), Ask("always-down"), Ask("wrong-key"),
+        Ask("no-pictures"), Ask("reflection", retries: 1), Ask("stopped", ct: stop.Token),
+        // Nothing listens on port 1, so here there really is no response.
+        Ask("unreachable", baseUrl: "http://127.0.0.1:1/v1"),
+        // The same 503 with a screenshot in the request: the run can go on without it.
+        Ask("screening-down", picture: true));
+    listener.Stop();
+    var (once, gateway, asked, down, key, pictures, reflection, stopped, unreachable, screening) =
+        (calls[0], calls[1], calls[2], calls[3], calls[4], calls[5], calls[6], calls[7], calls[8], calls[9]);
+
+    const string reason = "Nvidia reported: content safety screening is temporarily unavailable";
+    var recoversOk = once is { Text: "done", Requests: 2, Seconds: >= 0.9 }
+        && gateway is { Text: "done", Requests: 3, Seconds: >= 2.8 }
+        && asked is { Text: "done", Requests: 2, Seconds: >= 2.9 };
+    var givesUpOk = down is { Requests: 5, Seconds: >= 14.5 and < 30, Error: LmmProviderException { HttpStatus: 503, StatusLabel: "HTTP 503", Message: reason } }
+        && reflection is { Requests: 2, Error: LmmProviderException { HttpStatus: 503 } }
+        && stopped is { Requests: 1, Seconds: < 0.95, Error: OperationCanceledException };
+    var noRetryOk = key is { Requests: 1, Error: LmmProviderException { StatusLabel: "HTTP 401", Message: "Invalid API key" } }
+        && pictures is { Requests: 1, Error: LmmProviderException { IsTemporary: false } unread } && LmmErrorClassifier.RejectsImages(unread.Message);
+
+    var screeningOk = screening is { Requests: 2, Seconds: < 3, Error: LmmProviderException { PictureScreeningDown: true } }
+        && down.Error is LmmProviderException { PictureScreeningDown: true }
+        // Nvidia's own address sends the reason without OpenRouter's wrapping.
+        && new LmmProviderException(503, "", Read("""{"error":{"message":"content safety screening is temporarily unavailable"}}""")!, "").PictureScreeningDown
+        // A picture that was looked at and refused, and any other 503, are not this.
+        && !new LmmProviderException(422, "", "input rejected by content safety screening", "").PictureScreeningDown
+        && !new LmmProviderException(503, "", "The model is overloaded", "").PictureScreeningDown;
+
+    LmmProviderException Error(int status, bool fromProvider = true, Exception? inner = null) => new(status, "", "m", "", fromProvider: fromProvider, inner: inner);
+    var labelsOk = unreachable.Error is LmmProviderException { HttpStatus: 0, StatusLabel: "no HTTP response" }
+        // Vantage's own timeout and size limit are not the provider's answer, and are not asked again.
+        && Error(408, fromProvider: false) is { StatusLabel: "no HTTP response", IsTemporary: false }
+        && Error(413, fromProvider: false) is { StatusLabel: "no HTTP response", IsTemporary: false }
+        // Without a readable reason the message is the status itself, so it is not said twice.
+        && new LmmProviderException(502, "", "HTTP 502 from https://x.example/v1", "") is { StatusLabel: null, IsTemporary: true }
+        // A 200 without an answer was a response, and its message says so.
+        && Error(0, inner: new InvalidDataException("m")) is { StatusLabel: null, IsTemporary: false }
+        && new[] { 408, 500, 502, 503, 504, 520, 524 }.All(status => Error(status).IsTemporary)
+        && !new[] { 400, 401, 402, 403, 404, 413, 422, 501, 505, 525 }.Any(status => Error(status).IsTemporary);
+    var pausesOk = new[] { 1, 2, 3, 4, 9 }.Select(retry => CommonUtils.ServerErrorPause(retry, null).TotalSeconds).SequenceEqual(new double[] { 1, 2, 4, 8, 8 })
+        && CommonUtils.ServerErrorPause(1, 12).TotalSeconds == 12 && CommonUtils.ServerErrorPause(1, 900).TotalSeconds == 30;
+
+    static string? Read(string body) => LmmErrorClassifier.ExtractMessage(body);
+    string Wrapped(string message, string rest) => "{\"error\":{\"message\":\"" + message + "\",\"code\":503,\"metadata\":{" + rest + "}}}";
+    var reasonsOk = Read(upstream503) == reason
+        && Read(Wrapped("Provider returned error", "\"raw\":\"upstream\\n  connect error\",\"provider_name\":\"Nvidia\"")) == "Nvidia reported: upstream connect error"
+        && Read(Wrapped("Provider returned error", "\"raw\":{\"error\":{\"message\":\"overloaded\"}}")) == "overloaded"
+        // Nothing readable inside leaves OpenRouter's own words.
+        && Read(Wrapped("Provider returned error", "\"raw\":\"<html>503</html>\",\"provider_name\":\"Nvidia\"")) == "Provider returned error"
+        && Read(Wrapped("Provider returned error", "\"raw\":\"{\\\"code\\\":5}\"")) == "Provider returned error"
+        && Read(Wrapped("Provider returned error", "\"raw\":null")) == "Provider returned error"
+        && Read(Wrapped("Provider returned error", "\"raw\":\"" + new string('x', 900) + "\"")) is { Length: 301 }
+        // A message that already says something is kept.
+        && Read(Wrapped("No credits left", "\"raw\":\"other\"")) == "No credits left"
+        && Read("""{"error":{"message":"Provider returned error"}}""") == "Provider returned error";
+
+    string Show((string Text, Exception? Error, int Requests, double Seconds) call) =>
+        $"{call.Requests} requests in {call.Seconds:F1}s: {(call.Error is null ? call.Text : $"{call.Error.GetType().Name} {(call.Error as LmmProviderException)?.StatusLabel} {call.Error.Message}")}";
+    Console.WriteLine($"ServerErrorRecoveryValid={recoversOk} once=[{Show(once)}] gateway=[{Show(gateway)}] asked=[{Show(asked)}]");
+    Console.WriteLine($"ServerErrorGiveUpValid={givesUpOk} down=[{Show(down)}] reflection=[{Show(reflection)}] stopped=[{Show(stopped)}]");
+    Console.WriteLine($"NoPointlessRetryValid={noRetryOk} key=[{Show(key)}] pictures=[{Show(pictures)}]");
+    Console.WriteLine($"ErrorLabelsValid={labelsOk} unreachable=[{Show(unreachable)}]");
+    Console.WriteLine($"PictureScreeningValid={screeningOk} screening=[{Show(screening)}]");
+    Console.WriteLine($"ErrorPausesValid={pausesOk} UpstreamReasonsValid={reasonsOk}");
+    Environment.ExitCode = recoversOk && givesUpOk && noRetryOk && labelsOk && pausesOk && reasonsOk && screeningOk ? 0 : 1;
+    return;
+}
+
 if (args.Contains("--computer-use-prompt-self-test", StringComparer.OrdinalIgnoreCase))
 {
     var prompt = PROCEDURAL_MEMORY.ConstructSimpleWorkerProceduralMemory(

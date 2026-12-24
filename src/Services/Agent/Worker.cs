@@ -419,6 +419,7 @@ public sealed class Worker
                     temperature: _temperature,
                     maxNewTokens: ReflectionMaxNewTokens,
                     maxRetries: 2,
+                    serverErrorRetries: 1, // the run goes on without a reflection
                     ct: ct);
                 var (thoughts, answer) = CommonUtils.SplitThoughtsAnswer(reflectionText);
                 // Detect the case label (1/2/3) from the reflection text
@@ -669,7 +670,7 @@ public sealed class Worker
             await Task.Delay(pauseMs, ct);
             return new ActionResult(ActionOutcome.Failed, rlex.Message);
         }
-        catch (LmmProviderException pex) when (!_textOnly && LmmErrorClassifier.RejectsImages(pex.RawBody))
+        catch (LmmProviderException pex) when (!_textOnly && (pex.PictureScreeningDown || LmmErrorClassifier.RejectsImages(pex.Message)))
         {
             // The turn with the picture goes, so the next one is not a second
             // user message in a row.
@@ -677,18 +678,21 @@ public sealed class Worker
                 _generator.Messages.RemoveAt(_generator.Messages.Count - 1);
             SwitchToTextOnly();
             _turnCount++;
-            _taskContext.RecordSystemEvent("The model does not accept images; the run goes on without screenshots");
+            _taskContext.RecordSystemEvent(pex.PictureScreeningDown
+                ? "The provider cannot take images right now; the run goes on without screenshots"
+                : "The model does not accept images; the run goes on without screenshots");
             CommonUtils.LogDiagnostic("worker-switched-to-text-only", $"turn={_turnCount} status={pex.HttpStatus}");
             return new ActionResult(ActionOutcome.Failed,
-                "the model does not accept images, so Vantage goes on without screenshots, from the window's text and controls");
+                (pex.PictureScreeningDown ? "the provider cannot take pictures right now" : "the model does not accept images")
+                + ", so Vantage goes on without screenshots, from the window's text and controls");
         }
         catch (LmmProviderException pex)
         {
             _turnCount++;
             _taskContext.RecordSystemEvent("The provider request failed before a desktop action ran");
-            var status = pex.HttpStatus > 0 ? $"HTTP {pex.HttpStatus}" : "no HTTP response";
+            var status = pex.StatusLabel is { } label ? $" ({label})" : "";
             return new ActionResult(ActionOutcome.FailedFatal,
-                $"Provider request failed ({status}): {pex.Message}");
+                $"Provider request failed{status}: {pex.Message}");
         }
         finally
         {
