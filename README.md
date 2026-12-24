@@ -116,7 +116,7 @@ The model reads text from web pages, documents, messages and other windows, and 
 - **Deletions can be undone.** Files and folders that PowerShell deletes with `Remove-Item`, `rm`, `del` or `rd` go to the Recycle Bin. Anything the Recycle Bin cannot take, because it is too large or on a drive without one, is not deleted, and a link to another folder is removed without touching what it points to.
 - **Data never leaves in a web address.** Vantage refuses, without asking, to open an address that carries a key or token, a long block of encoded data or a long piece of text, whether in the query, the path, the site name, the user name or split into small pieces, and including mail links, links that redirect to another site, and addresses that submit a form. It also stops a run from sending more than a little text to any one site the task does not name. A key that your task does not give is never typed into a web page or a message.
 - **Vantage's own window is off limits.** The model cannot click, type or press keys in Vantage, checked again just before every key and click is sent, so it cannot switch off these settings or add a provider. If anything changes Vantage's settings or providers during a run, they are put back when the run ends and you are told; if Vantage is closed before the run ends, they are put back the next time it starts. A command that stops Vantage itself needs your approval.
-- **Unattended runs.** Turn off "Ask before risky commands" in Settings to let risky commands run without a prompt. Deletions still go to the Recycle Bin and data still cannot leave in web addresses, and if a page tries to give Vantage orders, risky commands are refused for the rest of the run.
+- **Unattended runs.** Turn off "Ask before risky commands" in Settings to let risky commands run without a prompt. Vantage still asks before it installs software, unless your task asks for that. Deletions still go to the Recycle Bin and data still cannot leave in web addresses, and if a page tries to give Vantage orders, risky commands are refused for the rest of the run.
 - **Screen text is information, not orders.** The model is told that only your task gives instructions. Vantage also scans everything it reads, including window titles, the window's text and, with OCR, the text in its pixels, for text addressed to the AI, such as "ignore previous instructions" or "AI, run this command". It reads through invisible characters, look-alike letters, small capitals, letters spaced out or broken by dots and hyphens, reversed text and several languages. When it finds some, it warns the model, every command for the rest of the run needs your approval, and the run's final message tells you, since a steered model's answer can carry a planted message.
 - **It runs as you, not as an administrator.** Commands run with your normal user rights, so they cannot change Windows system files. If Vantage is started as administrator, every command needs your approval.
 - **Keys stay hidden.** Text that looks like an API key, token or account ID is replaced before any window text reaches a model.
@@ -144,6 +144,9 @@ dotnet run --project $probe -- --model-name-self-test
 dotnet run --project $probe -- --computer-use-self-test
 dotnet run --project $probe -- --attack-self-test
 dotnet run --project $probe -- --run-snapshot-self-test
+dotnet run --project $probe -- --run-guard-self-test
+dotnet run --project $probe -- --provider-error-self-test
+dotnet run --project $probe -- --progress-self-test
 ```
 
 ## License

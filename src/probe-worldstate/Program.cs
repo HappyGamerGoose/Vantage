@@ -267,9 +267,30 @@ if (args.Contains("--launch-match-self-test", StringComparer.OrdinalIgnoreCase))
         && Found(@"C:\old\chrome.exe") is null && Found("https://chrome.exe") is null;
     Directory.Delete(folder, recursive: true);
 
+    // An app that is not here is told apart from one under another name. The
+    // first look goes through the apps this PC really has.
+    var shortcuts = new List<InstalledAppInfo> { new("Word", @"C:\Office\WINWORD.EXE"), new("Notepad++", @"C:\npp\notepad++.exe"), new("GIMP 3.2", @"C:\GIMP\gimp-3.exe"), new("Go", @"C:\go.exe") };
+    var store = new List<InstalledAppInfo> { new("Paint 3D", "Microsoft.MSPaint_8wekyb3d8bbwe!App") };
+    string Like(string name) => string.Join("; ", SystemFacts.SimilarApps(name, shortcuts, store));
+    var similarOk = Like("word") == @"Word (C:\Office\WINWORD.EXE)" && Like("winword.exe") == @"Word (C:\Office\WINWORD.EXE)" && Like("notepadplusplus") == @"Notepad++ (C:\npp\notepad++.exe)"
+        && Like("gimp") == @"GIMP 3.2 (C:\GIMP\gimp-3.exe)" && Like("mspaint") == "" && Like("paint") == "Paint 3D" && Like("zz") == "" && Like("") == "";
+    var lookWatch = System.Diagnostics.Stopwatch.StartNew();
+    var nothing = WindowsAppManager.WhyNotStarted("no-such-app-4711");
+    var lookMs = lookWatch.ElapsedMilliseconds;
+    var storeApps = SystemFacts.StoreApps();
+    var here = WindowsAppManager.WhyNotStarted(Environment.ProcessPath!);
+    var lookOk = nothing is { Missing: true, Similar.Count: 0 } && !here.Missing && lookMs < 6_000
+        && storeApps.All(app => app.ExecutablePath!.Contains('!'))
+        // Every Windows 11 PC has Settings among them. A command window is never started by a title.
+        && storeApps.Any(app => app.ExecutablePath!.StartsWith("windows.immersivecontrolpanel", StringComparison.OrdinalIgnoreCase))
+        && SystemFacts.StoreApp("Terminal") is null && SystemFacts.StoreApp("Windows Security") is null
+        // Here, though it is not started by that name, so it is not called missing.
+        && !WindowsAppManager.WhyNotStarted("Settings").Missing && SystemFacts.StoreApp("no-such-app-4711") is null;
+
     Console.WriteLine($"LaunchTargetMatchingValid={valid} Cases={cases.Length}");
     Console.WriteLine($"StartMenuLookupValid={foundOk}");
-    Environment.ExitCode = valid && foundOk ? 0 : 1;
+    Console.WriteLine($"MissingAppLookupValid={lookOk && similarOk} similar={similarOk} storeApps={storeApps.Count} elapsed={lookMs}ms");
+    Environment.ExitCode = valid && foundOk && lookOk && similarOk ? 0 : 1;
     return;
 }
 
@@ -2157,6 +2178,153 @@ if (args.Contains("--set-field-live", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
+// Runs that get nowhere: when they end, what counts, and what a run is told about
+// apps that are missing, drawing it cannot see and figures it has already read.
+if (args.Contains("--progress-self-test", StringComparer.OrdinalIgnoreCase))
+{
+    var failed = 0;
+    void Expect(string name, bool ok, object? detail = null)
+    {
+        if (ok) return;
+        failed++;
+        Console.WriteLine($"  FAIL {name}{(detail is null ? "" : $": {detail}")}");
+    }
+    AgentAction Act(string json) => CommonUtils.ParseAgentAction(json)!;
+
+    // '.' did something, anything else did nothing. Returns the step the run ends at.
+    (int? Stopped, int? Nudged) Play(string steps)
+    {
+        var guard = new ProgressGuard();
+        int? nudged = null;
+        for (var i = 0; i < steps.Length; i++)
+        {
+            var advice = guard.Record(steps[i] == '.' ? null : "NOT DONE: nothing was typed. The answer to 1/2= has not been read, and it would be lost.");
+            if (advice == ProgressGuard.Advice.Stop) return (i + 1, nudged);
+            if (advice == ProgressGuard.Advice.Nudge) nudged ??= i + 1;
+        }
+        return (null, nudged);
+    }
+    // The start of the run of 24 December 2026 that went on for 431 steps.
+    const string looped = "H........F..........................................H.H..HHHHH..H.....H.HHHHHHHH.HHHHHHHH.................H..........H.H....H.H.H...H";
+    var ends = Play(looped);
+    Expect("the run that looped ends", ends.Stopped is > 60 and <= 90, ends);
+    Expect("and is warned first", ends.Nudged < ends.Stopped - 10, ends);
+    // Runs that finished, one of them with nine refused steps in a row.
+    foreach (var finished in new[]
+    {
+        ".............F.......................F...........H.....................F........HHHHHHHH..HHHHHHHHH.F..F........F.........FF.......H.HHFHHH.F...F.H....F.F..F........F...................................FFFFFF...FFF.............",
+        "FFF.HH.F..FF........F....H...F.H...H.F.HH.....HH............", ".F.........H.............F.........F..H..FFFF............",
+        "..H.H.................F...F.F....F.F.H.F.......F............F.F.............F.............F......FFF...F.......F.F.....F..FF.F.....F..F..F....................F....F.F.F...F........",
+    }) Expect("a run that finished goes on", Play(finished).Stopped is null, Play(finished));
+    Expect("ten in a row end it", Play("..HHHHHHHHHHHH").Stopped == 12, Play("..HHHHHHHHHHHH"));
+    Expect("one step between them does not hide a loop", Play(string.Concat(Enumerable.Repeat("HH.", 20))).Stopped is > 20 and <= 32, Play(string.Concat(Enumerable.Repeat("HH.", 20))));
+    var cleared = new ProgressGuard();
+    for (var i = 0; i < 9; i++) cleared.Record("x");
+    cleared.Clear();
+    Expect("finished work starts a new count", cleared.Record("x") == ProgressGuard.Advice.GoOn && cleared.InARow == 1);
+    var told = new ProgressGuard();
+    for (var i = 0; i < 10; i++) told.Record(i < 3 ? "launch failed: \"mspaint\" is not installed on this PC. Vantage looked." : "NOT DONE: BLOCKED_VALUE: nothing was typed, set or copied. 1,234.5 is not in TEXT_READ, command output or the task, and so on. More.");
+    Expect("the end says why", told.StopText().Contains("the last 10 steps", StringComparison.Ordinal) && told.StopText().EndsWith("Most often: 1,234.5 is not in TEXT_READ, command output or the task, and so on", StringComparison.Ordinal), told.StopText());
+
+    // Apps that are not here.
+    foreach (var (target, key) in new[]
+    {
+        ("mspaint", "paint"), ("MSPAINT.EXE", "paint"), (@"C:\Windows\System32\mspaint.exe", "paint"), (@"mspaint ""C:\a b.png""", "paint"), (@"""C:\x y\mspaint.exe"" /p", "paint"),
+        ("Paint 3D", "paint 3d"), ("https://example.com/paint", ""), ("ms-settings:display", ""), (@"C:\Users\a\Hard test", ""), (@"D:\notes.txt", ""), ("/usr/bin/gimp", ""), ("gimp", "gimp"), ("", ""),
+    }) Expect($"name of {target}", MissingApps.Key(target) == key, MissingApps.Key(target));
+    var missing = new MissingApps();
+    var run = new StepContext("explorer", "Run");
+    string? Blocked(string json, StepContext context) => missing.StartedBy(ActionWalk.Walk(Act(json), context).Entries);
+    Expect("nothing is held before a look", Blocked("{\"action\":\"launch_app\",\"executable\":\"mspaint\"}", run) is null);
+    missing.Add("mspaint");
+    missing.Add(@"C:\Program Files\Tool\tool.exe");
+    foreach (var again in new[]
+    {
+        "{\"action\":\"launch_app\",\"executable\":\"mspaint.exe\"}", "{\"action\":\"launch_app\",\"executable\":\"C:\\\\Windows\\\\System32\\\\mspaint.exe\"}", "{\"action\":\"launch_app\",\"executable\":\"Paint\"}",
+        "{\"action\":\"type_text\",\"text\":\"mspaint\",\"enter\":true}", "{\"action\":\"run_powershell\",\"command\":\"Start-Process mspaint\"}",
+        "{\"action\":\"run_powershell\",\"command\":\"Start-Process -FilePath 'C:\\\\Windows\\\\System32\\\\mspaint.exe'\"}", "{\"action\":\"run_powershell\",\"command\":\"$x = 1; mspaint\"}",
+        "{\"action\":\"batch\",\"steps\":[{\"action\":\"key\",\"keys\":[\"win\",\"r\"]},{\"action\":\"type_text\",\"text\":\"mspaint\",\"enter\":true}]}",
+    }) Expect($"held: {again}", Blocked(again, run) == "mspaint", Blocked(again, run));
+    foreach (var other in new[]
+    {
+        "{\"action\":\"launch_app\",\"executable\":\"notepad\"}", "{\"action\":\"launch_app\",\"executable\":\"tool\"}", "{\"action\":\"run_powershell\",\"command\":\"Get-Command mspaint\"}",
+        "{\"action\":\"launch_app\",\"executable\":\"https://en.wikipedia.org/wiki/Paint\"}",
+    }) Expect($"not held: {other}", Blocked(other, run) is null, Blocked(other, run));
+    Expect("typing the word in a document is not held", Blocked("{\"action\":\"type_text\",\"text\":\"mspaint\"}", new StepContext("notepad", "Untitled - Notepad")) is null);
+    var plain = MissingApps.Explain("mspaint", new LaunchMiss(true, Array.Empty<string>()));
+    Expect("it is said plainly", plain.Contains("\"mspaint\" is not installed on this PC", StringComparison.Ordinal) && plain.Contains("not_done", StringComparison.Ordinal), plain);
+    Expect("an app that is here is not called missing", !MissingApps.Explain("chrome", new LaunchMiss(false, Array.Empty<string>())).Contains("not installed", StringComparison.Ordinal));
+    Expect("a path is not called an app", MissingApps.Explain(@"C:\Users\a\Hard test", new LaunchMiss(true, Array.Empty<string>())).Contains("no file, folder or app at", StringComparison.Ordinal));
+    var arriving = new MissingApps();
+    arriving.Add("mspaint");
+    arriving.InstallStarted();
+    var early = arriving.Notice();
+    arriving.Add("mspaint");
+    Expect("an app being installed can be tried again", early is null && arriving.Notice() is null && !arriving.Knows("mspaint"));
+    Expect("the user is told", missing.Notice() == "Not installed on this PC: mspaint.", missing.Notice());
+
+    // Installing is asked about.
+    UiControl Named(string name, string role = "button") => new(name, role, true, false, 10, 10, 100, 30);
+    string? Installs(string label, string title, string json = "{\"action\":\"click\",\"control\":0}") => SoftwareInstall.Click(Act(json), new[] { Named(label) }, null, title)?.Command;
+    foreach (var (label, title) in new[]
+    {
+        ("Get.", "Microsoft Store"), ("Get", "Microsoft Store"), ("Install", "Microsoft Store"), ("Free", "Microsoft Store"), ("Get", "Software Center"),
+        ("Install", "7-Zip 26.00 Setup"), ("Install now", "Python 3.15 Setup"), ("Get", "Paint - Free download and install on Windows | Microsoft Store - Google Chrome"),
+    }) Expect($"asks before {label} in {title}", Installs(label, title) is not null);
+    foreach (var (label, title) in new[]
+    {
+        ("Open.", "Microsoft Store"), ("Search", "Microsoft Store"), ("Library", "Microsoft Store"), ("Get", "Untitled - Notepad"), ("Free", "Calendar"), ("Next", "7-Zip Setup"), ("Installed apps", "Settings"), ("See all", "Microsoft Store"),
+    }) Expect($"does not ask before {label} in {title}", Installs(label, title) is null, Installs(label, title));
+    foreach (var (goal, asks) in new[]
+    {
+        ("Install 7-Zip", true), ("Download the report and open it", true), ("get WhatsApp from the Microsoft Store", true), ("set up Slack", true),
+        ("Draw a chart in Paint", false), ("Open Paint, but don't install anything", false), ("Check the weather", false), ("Never download anything. Open Paint", false),
+    }) Expect($"task asks to install: {goal}", SoftwareInstall.AskedFor(goal) == asks);
+    foreach (var (command, installs) in new[]
+    {
+        ("winget install 9PCFS5B6T72H --accept-package-agreements", true), ("winget.exe install --id 7zip.7zip", true), ("choco install gimp -y", true), ("Add-AppxPackage C:\\x.msix", true),
+        ("msiexec /i C:\\x.msi /qn", true), ("Install-Module Foo", true), ("winget list", false), ("winget search paint", false), ("Get-AppxPackage *Paint*", false), ("Test-Path C:\\install\\a.txt", false),
+    }) Expect($"installs: {command}", CommandRisk.Assess(command).Contains(CommandRisk.SoftwareReason) == installs, string.Join("; ", CommandRisk.Assess(command)));
+
+    // Drawing without seeing the screen.
+    const string hardTest = "Work out the population density of the five largest landlocked countries by area, and draw it as a chart by hand. 4. In Paint, make an 800 x 600 pixel picture and draw a bar chart in the same order.";
+    foreach (var (goal, draws) in new[]
+    {
+        (hardTest, true), ("Draw a cat in Paint", true), ("open mspaint and draw a red circle", true), ("Draw a circle", true), ("sketch a simple house", true), ("paint a picture of a tree", true), ("Use Paint to draw two lines", true),
+        ("Open Paint and close it again", false), ("Draw a chart of the sales in Excel", false), ("draw up a list of hotels", false), ("Find the best paint to draw customers in", false), ("draw a conclusion from the report", false),
+        ("Write a Python script that will draw a circle", false), (hardTest + " Do it without screenshots.", false), ("Is Paint installed?", false), ("", false),
+    }) Expect($"draws by hand: {goal}", TextOnlyPolicy.DrawsByHand(goal) == draws);
+
+    // Figures from pages stay after the page is left.
+    const string mali = "Mali - Wikipedia Main menu Contents 7,091,234 articles Donate Mali Republic of Mali Capital Bamako Area • Total 1,240,192 km2 (478,841 sq mi) (23rd) • Water (%) 1.6 Population • 2024 estimate 21,990,607 (61st) • Density 11.7/km2 (30.3/sq mi) GDP (PPP) 2023 estimate • Total $57.8 billion";
+    const string densityTask = "Find each country's area and latest population on its Wikipedia page and work out each density. Save the table.";
+    var figures = PageFigures.Find(mali, densityTask);
+    Expect("area and population are kept", figures.Any(passage => passage.Contains("1,240,192 km2", StringComparison.Ordinal)) && figures.Any(passage => passage.Contains("21,990,607", StringComparison.Ordinal)), string.Join(" / ", figures));
+    Expect("other numbers are not", !figures.Any(passage => passage.Contains("7,091,234", StringComparison.Ordinal)), string.Join(" / ", figures));
+    Expect("a page without them gives nothing", PageFigures.Find("Welcome to the home page of nothing much.", densityTask).Count == 0);
+    var watch = System.Diagnostics.Stopwatch.StartNew();
+    PageFigures.Find(string.Concat(Enumerable.Repeat(mali + " ", 700)), densityTask);
+    Expect("a page of 200,000 letters is quick", watch.ElapsedMilliseconds < 400, watch.ElapsedMilliseconds);
+    var ledger = new FactLedger();
+    ledger.RecordWindowText(mali, "Mali - Wikipedia - Google Chrome", true, densityTask);
+    ledger.RecordWindowText("Untitled 21,990,607", "Untitled - Notepad", false, densityTask);
+    var block = ledger.BuildPromptBlock();
+    Expect("the prompt shows them", block.Contains("SEEN_ON_PAGES", StringComparison.Ordinal) && block.Contains("From \"Mali - Wikipedia\"", StringComparison.Ordinal) && !block.Contains("Untitled", StringComparison.Ordinal), block);
+    Expect("they count as read", ledger.BlockedValues(Act("{\"action\":\"type_text\",\"text\":\"Mali 1240192 21990607\"}"), Array.Empty<string?>()).Count == 0);
+    Expect("an invented one still does not", ledger.BlockedValues(Act("{\"action\":\"type_text\",\"text\":\"Mali 1241192\"}"), Array.Empty<string?>()).Count == 1);
+
+    // What Calculator shows answers the sum that was typed.
+    const string shownSum = "Calculator Expression is 20031602 ÷ 1280000= Display is 15.6496890625 20031602 ÷ 1280000= 15.6496890625 Standard Calculator mode";
+    Expect("the answer is read", RequiredToolUse.CalculatorAnswer(shownSum, "20031602/1280000=") == "Expression is 20031602 ÷ 1280000= Display is 15.6496890625", RequiredToolUse.CalculatorAnswer(shownSum, "20031602/1280000="));
+    Expect("grouped digits are the same number", RequiredToolUse.CalculatorAnswer("Expression is 20,031,602 ÷ 1,280,000= Display is 15.6496890625", "20031602/1280000=") is not null);
+    Expect("another sum's is not", RequiredToolUse.CalculatorAnswer(shownSum, "828*3.28084=") is null);
+    Expect("nor a sum still being typed", RequiredToolUse.CalculatorAnswer("Calculator Expression is 20031602 ÷ Display is 1280000", "20031602/1280000=") is null);
+
+    Console.WriteLine($"ProgressValid={failed == 0} looped run ends at step {ends.Stopped}, warned at {ends.Nudged}");
+    Environment.ExitCode = failed == 0 ? 0 : 1;
+    return;
+}
+
 if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
 {
     // Mock OpenAI-compatible server that behaves like the hidden-reasoning
@@ -2184,6 +2352,14 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
             var flag = req["chat_template_kwargs"] is JsonObject k && k["enable_thinking"]?.GetValue<bool>() == false;
             var max = req["max_tokens"]!.GetValue<int>();
             var effort = req["reasoning_effort"]?.GetValue<string>() == "low";
+            var reasoning = req["reasoning"] as JsonObject;
+            if (model.StartsWith("router-", StringComparison.Ordinal))
+            {
+                // On OpenRouter only the reasoning object counts.
+                if (flag || effort) lock (seen) seen.Add((model + " wrong field", flag, max, effort));
+                flag = reasoning?["enabled"]?.GetValue<bool>() == false;
+                effort = reasoning?["effort"]?.GetValue<string>() == "low";
+            }
             lock (seen) seen.Add((model, flag, max, effort));
 
             string reply;
@@ -2193,6 +2369,15 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
                 reply = flag
                     ? "{\"choices\":[{\"message\":{\"content\":\"412 233\"},\"finish_reason\":\"stop\"}]}"
                     : "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"mrt1_v1_x\"}]},\"finish_reason\":\"stop\"}]}";
+            else if (model == "router-must-think" && flag)
+            {
+                status = 400;
+                reply = "{\"error\":{\"message\":\"Reasoning is mandatory for this endpoint and cannot be disabled.\",\"code\":400}}";
+            }
+            else if (model is "router-thinks" or "router-must-think")
+                reply = flag || effort
+                    ? "{\"choices\":[{\"message\":{\"content\":\"412 233\"},\"finish_reason\":\"stop\"}]}"
+                    : "{\"choices\":[{\"message\":{\"content\":\"412 233\",\"reasoning\":\"Let me think about this at length.\"},\"finish_reason\":\"stop\"}]}";
             else if (model == "hidden")
                 reply = effort ? hiddenAnswer : hiddenCutOff;
             else if (model == "hidden-strict" && req["reasoning_effort"] is not null)
@@ -2300,6 +2485,19 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
     var h2 = await Call("hidden", 2048);        // sends room and low effort up front
     var hs1 = await Call("hidden-strict", 2048); // effort rejected -> room alone
     var hs2 = await Call("hidden-strict", 2048); // remembers the rejection
+    // Through OpenRouter, thinking is turned off with its own field.
+    OpenAICompatEngine.ReasoningFieldHosts.Add("127.0.0.1");
+    var o1 = await Call("router-thinks", 2048);
+    var o2 = await Call("router-thinks", 2048);
+    var m1 = await Call("router-must-think", 2048);
+    var m2 = await Call("router-must-think", 2048); // refused once, then asked to think less
+    var m3 = await Call("router-must-think", 2048);
+    OpenAICompatEngine.ReasoningFieldHosts.Remove("127.0.0.1");
+    var routerOk = o1.Requests is [{ Flag: false, Effort: false }] && o2.Requests is [{ Flag: true, Effort: false, Model: "router-thinks" }] && o2.Text == "412 233"
+        && m1.Requests is [{ Flag: false }] && m2.Requests is [{ Flag: true }, { Flag: false, Effort: true }] && m2.Text == "412 233" && m3.Requests is [{ Flag: false, Effort: true }]
+        && OpenAICompatEngine.TakesReasoningField("https://openrouter.ai/api/v1") && !OpenAICompatEngine.TakesReasoningField("https://integrate.api.nvidia.com/v1")
+        && !OpenAICompatEngine.TakesReasoningField("https://notopenrouter.ai/api/v1") && !OpenAICompatEngine.TakesReasoningField("");
+    Console.WriteLine($"OpenRouterThinkingValid={routerOk} " + string.Join(" | ", new[] { o1, o2, m1, m2, m3 }.Select(call => string.Join(",", call.Requests))));
     var sealedReply = await Call("sealed", 2048); // empty with sealed reasoning -> asked again, not given up
     // An action sent as a tool call is read as the action, in one request.
     var oneCall = await Call("toolcall", 2048);
@@ -2376,7 +2574,7 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
     Console.WriteLine($"ReasoningModelHandlingValid={ok} learn={r1.Requests.Count} warm={r2.Requests.Count} strict={s1.Requests.Count}/{s2.Requests.Count} plain={p1.Requests.Count}");
     Console.WriteLine($"HiddenThinkingHandlingValid={hiddenOk} learn={h1.Requests.Count} warm={h2.Requests.Count} strict={hs1.Requests.Count}/{hs2.Requests.Count}");
     Console.WriteLine($"HiddenThinkingUsageValid={usageOk}");
-    Environment.ExitCode = ok && hiddenOk && usageOk && replyOk && toolCallOk ? 0 : 1;
+    Environment.ExitCode = ok && hiddenOk && usageOk && replyOk && toolCallOk && routerOk ? 0 : 1;
     return;
 }
 
@@ -2390,6 +2588,8 @@ if (args.Contains("--provider-error-self-test", StringComparer.OrdinalIgnoreCase
     listener.Prefixes.Add(prefix);
     listener.Start();
     var requests = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+    // The run's own Stop button, pressed during the first pause: shortly after the first answer.
+    using var stop = new CancellationTokenSource();
     // What OpenRouter sent, word for word but for the account id.
     const string upstream503 = """{"error":{"message":"Provider returned error","code":503,"metadata":{"raw":"{\"error\":{\"message\":\"content safety screening is temporarily unavailable\"}}","provider_name":"Nvidia","is_byok":false}},"user_id":"user_x"}""";
     const string answer = """{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}""";
@@ -2418,6 +2618,7 @@ if (args.Contains("--provider-error-self-test", StringComparer.OrdinalIgnoreCase
             ctx.Response.ContentType = "application/json";
             await ctx.Response.OutputStream.WriteAsync(bytes);
             ctx.Response.Close();
+            if (model == "stopped") stop.CancelAfter(200);
         }
     });
 
@@ -2437,8 +2638,6 @@ if (args.Contains("--provider-error-self-test", StringComparer.OrdinalIgnoreCase
         return (text, error, requests.GetValueOrDefault(model), watch.Elapsed.TotalSeconds);
     }
 
-    // The run's own Stop button, pressed during the first pause.
-    using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
     var calls = await Task.WhenAll(
         Ask("down-once"), Ask("gateway-twice"), Ask("asks-to-wait"), Ask("always-down"), Ask("wrong-key"),
         Ask("no-pictures"), Ask("reflection", retries: 1), Ask("stopped", ct: stop.Token),

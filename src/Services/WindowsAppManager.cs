@@ -211,13 +211,30 @@ public static class WindowsAppManager
                 catch { /* fall back to direct start below */ }
             }
 
-            StartByName(executable, string.Empty);
+            StartByName(trimmed, string.Empty);
             return true;
         }
         catch
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Why an app did not start: nothing on this PC has that name, or it is here
+    /// and would not run. Only called after a launch failed, since it goes
+    /// through every installed app.
+    /// </summary>
+    public static LaunchMiss WhyNotStarted(string executable)
+    {
+        var name = executable.Trim().Trim('"');
+        if (File.Exists(name) || Directory.Exists(name)) return new LaunchMiss(false, Array.Empty<string>());
+        var shortcuts = SystemFacts.InstalledApps().Apps;
+        if (SystemFacts.InstalledPath(name, shortcuts) is not null) return new LaunchMiss(false, Array.Empty<string>());
+        var store = SystemFacts.StoreApps();
+        return store.Any(app => app.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            ? new LaunchMiss(false, Array.Empty<string>())
+            : new LaunchMiss(true, SystemFacts.SimilarApps(name, shortcuts, store));
     }
 
     /// <summary>
@@ -237,9 +254,17 @@ public static class WindowsAppManager
         // Any other error, such as a declined administrator prompt, stands.
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode is FileNotFound or PathNotFound)
         {
-            if (SystemFacts.InstalledPath(file, SystemFacts.InstalledApps().Apps) is not { } path) throw;
-            CommonUtils.LogDiagnostic("launch-from-start-menu", $"name={file} path={path}");
-            Process.Start(new ProcessStartInfo { FileName = path, Arguments = arguments, UseShellExecute = true });
+            if (SystemFacts.InstalledPath(file, SystemFacts.InstalledApps().Apps) is { } path)
+            {
+                CommonUtils.LogDiagnostic("launch-from-start-menu", $"name={file} path={path}");
+                Process.Start(new ProcessStartInfo { FileName = path, Arguments = arguments, UseShellExecute = true });
+                return;
+            }
+            // An app from the Store has no program Windows finds by name. Paint 3D
+            // is tried as Paint with an argument first, so only a whole name counts.
+            if (arguments.Length > 0 || SystemFacts.StoreApp(file) is not { } id) throw;
+            CommonUtils.LogDiagnostic("launch-store-app", $"name={file} id={id}");
+            Process.Start(new ProcessStartInfo { FileName = "explorer.exe", Arguments = @"shell:AppsFolder\" + id, UseShellExecute = true });
         }
     }
 

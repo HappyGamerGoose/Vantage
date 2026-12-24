@@ -530,12 +530,16 @@ internal sealed class ComputerUseSession
             return false;
         }
 
-        var matches = WindowsAppManager.ListVisibleWindows()
+        var open = WindowsAppManager.ListVisibleWindows();
+        var matches = open
             .Where(candidate => candidate.Handle == handle && candidate.Pid == pid)
             .ToList();
         if (matches.Count != 1)
         {
-            error = $"window_id {normalized} no longer resolves to exactly one visible window; call list_windows again";
+            // The list comes with the refusal: told only to ask for it, a run sent the
+            // same closed window's id for 27 minutes.
+            error = $"window_id {normalized} is no longer open, so forget it. " +
+                    (open.Count == 0 ? "No window is open now." : "Open now: " + string.Join("; ", open.Take(12).Select(candidate => $"{FormatWindowId(candidate)} \"{OneLine(candidate.Title, 60)}\"")));
             return false;
         }
         window = matches[0];

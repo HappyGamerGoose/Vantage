@@ -88,6 +88,82 @@ internal static class SystemFacts
         return paths.Count == 1 ? paths[0] : null;
     }
 
+    private static readonly object StoreGate = new();
+    private static List<InstalledAppInfo> _storeApps = new();
+    private static long _storeReadAt = long.MinValue / 2;
+
+    /// <summary>
+    /// Apps from the Microsoft Store and others packaged like them, with the id
+    /// that starts each. They are in the Start menu but have no shortcut file.
+    /// </summary>
+    internal static List<InstalledAppInfo> StoreApps()
+    {
+        lock (StoreGate)
+        {
+            if (Environment.TickCount64 - _storeReadAt < 60_000) return _storeApps;
+            var apps = new List<InstalledAppInfo>();
+            // The shell's objects belong to one thread, and are slow from any other.
+            var reader = new Thread(() =>
+            {
+                try
+                {
+                    if (Type.GetTypeFromProgID("Shell.Application") is not { } type || Activator.CreateInstance(type) is not { } created) return;
+                    dynamic shell = created;
+                    dynamic items = shell.NameSpace("shell:AppsFolder").Items();
+                    for (var i = 0; i < (int)items.Count; i++)
+                    {
+                        dynamic item = items.Item(i);
+                        // Package!App. The others are ordinary programs, which have shortcuts.
+                        if (item.Path is string id && id.Contains('!') && !id.Contains('\\') && item.Name is string name) apps.Add(new InstalledAppInfo(name, id));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    CommonUtils.LogDiagnostic("store-apps-failed", ex.Message);
+                }
+            }) { IsBackground = true };
+            reader.SetApartmentState(ApartmentState.STA);
+            reader.Start();
+            if (!reader.Join(5_000)) return _storeApps;
+            _storeApps = apps;
+            _storeReadAt = Environment.TickCount64;
+            return _storeApps;
+        }
+    }
+
+    /// <summary>
+    /// The id of the one Store app with exactly this name. A command window and
+    /// Windows Security are not started this way: the safety checks know them by
+    /// their programs' own names.
+    /// </summary>
+    internal static string? StoreApp(string name)
+    {
+        var wanted = name.Trim().Trim('"');
+        if (wanted.Length == 0 || wanted.IndexOfAny(['\\', '/', ':']) >= 0) return null;
+        if (wanted.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) wanted = wanted[..^4];
+        var ids = StoreApps().Where(app => app.Name.Equals(wanted, StringComparison.OrdinalIgnoreCase)).Select(app => app.ExecutablePath!).Distinct().Take(2).ToList();
+        return ids.Count == 1 && !LeftToItsProgram(ids[0]) ? ids[0] : null;
+    }
+
+    private static bool LeftToItsProgram(string id) =>
+        id.Contains("SecHealth", StringComparison.OrdinalIgnoreCase) ||
+        id.Contains("Terminal", StringComparison.OrdinalIgnoreCase) || id.Contains("PowerShell", StringComparison.OrdinalIgnoreCase)
+        || id.Contains("Ubuntu", StringComparison.OrdinalIgnoreCase) || id.Contains("Linux", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Installed apps whose name is like the one asked for: "word" for a shortcut called Word, "notepadplusplus" for Notepad++.</summary>
+    internal static IReadOnlyList<string> SimilarApps(string name, IEnumerable<InstalledAppInfo> shortcuts, IEnumerable<InstalledAppInfo> storeApps)
+    {
+        static string Letters(string text) => new(text.Replace("+", "plus", StringComparison.Ordinal).Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+        var file = name.Trim().Trim('"');
+        file = Letters(Path.GetFileNameWithoutExtension(file[(file.LastIndexOfAny(['\\', '/']) + 1)..]));
+        if (file.Length < 3) return Array.Empty<string>();
+        bool Alike(string other) => Letters(other) is { Length: >= 3 } letters && (letters.Contains(file, StringComparison.Ordinal) || file.Contains(letters, StringComparison.Ordinal));
+        return shortcuts.Where(app => Alike(app.Name) || (app.ExecutablePath is { } path && Alike(Path.GetFileNameWithoutExtension(path))))
+            .Select(app => app.ExecutablePath is { } path ? $"{app.Name} ({path})" : app.Name)
+            .Concat(storeApps.Where(app => Alike(app.Name)).Select(app => app.Name))
+            .Distinct(StringComparer.OrdinalIgnoreCase).Take(5).ToList();
+    }
+
     private static string? SafeResolveShortcut(string lnkPath)
     {
         try

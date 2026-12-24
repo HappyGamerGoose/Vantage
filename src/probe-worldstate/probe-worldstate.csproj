@@ -59,6 +59,9 @@
     <Compile Include="..\Services\Agent\FactLedger.cs" Link="FactLedger.cs" />
     <Compile Include="..\Services\Agent\Chord.cs" Link="Chord.cs" />
     <Compile Include="..\Services\Agent\RepeatGuard.cs" Link="RepeatGuard.cs" />
+    <Compile Include="..\Services\Agent\ProgressGuard.cs" Link="ProgressGuard.cs" />
+    <Compile Include="..\Services\Agent\MissingApps.cs" Link="MissingApps.cs" />
+    <Compile Include="..\Services\Agent\PageFigures.cs" Link="PageFigures.cs" />
     <Compile Include="..\Services\Agent\PageTextReader.cs" Link="PageTextReader.cs" />
     <Compile Include="..\Common\NativeInterop.cs" Link="NativeInterop.cs" />
     <Compile Include="..\Services\InputOriginGuard.cs" Link="InputOriginGuard.cs" />

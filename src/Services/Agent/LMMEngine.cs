@@ -332,6 +332,13 @@ public sealed class OpenAICompatEngine : LMMEngine
     internal const int HiddenThinkingAllowance = 4096;
     internal const string HiddenThinkingEffort = "low";
 
+    /// <summary>Hosts that steer thinking with one `reasoning` object, whichever provider answers.</summary>
+    internal static readonly HashSet<string> ReasoningFieldHosts = new(StringComparer.OrdinalIgnoreCase) { "openrouter.ai" };
+
+    internal static bool TakesReasoningField(string baseUrl) =>
+        Uri.TryCreate(baseUrl, UriKind.Absolute, out var address)
+        && (ReasoningFieldHosts.Contains(address.Host) || ReasoningFieldHosts.Any(host => address.Host.EndsWith("." + host, StringComparison.OrdinalIgnoreCase)));
+
     private sealed record OpenAiReply(LmmResponse Response, bool HadReasoning, string? FinishReason, bool EncryptedReasoning = false);
 
     // Newer OpenAI-style models reject `max_tokens` and fixed temperatures.
@@ -340,6 +347,8 @@ public sealed class OpenAICompatEngine : LMMEngine
         new(Capabilities.UseMaxCompletionTokens.Select(key => new KeyValuePair<string, byte>(key, 0)));
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> OmitTemperature =
         new(Capabilities.OmitTemperature.Select(key => new KeyValuePair<string, byte>(key, 0)));
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> StillThinks = new();
 
     private static void RememberCapabilities()
     {
@@ -390,7 +399,9 @@ public sealed class OpenAICompatEngine : LMMEngine
         async Task<OpenAiReply> SendAsync(int maxTokens, bool wantFlag, bool wantLowEffort)
         {
             var useFlag = wantFlag && !(SuppressThinking.TryGetValue(key, out var ok) && !ok);
-            var useEffort = wantLowEffort && !(HiddenThinking.TryGetValue(key, out var accepted) && !accepted);
+            // Where thinking cannot be turned off, OpenRouter still takes less of it.
+            var cannotStop = TakesReasoningField(BaseUrl) && SuppressThinking.TryGetValue(key, out var stops) && !stops;
+            var useEffort = (wantLowEffort || cannotStop) && !(HiddenThinking.TryGetValue(key, out var accepted) && !accepted);
             try
             {
                 return await SendOnceAsync(request, maxTokens, useFlag, useEffort, ct);
@@ -398,7 +409,9 @@ public sealed class OpenAICompatEngine : LMMEngine
             catch (LmmProviderException pex) when (useFlag
                 && (pex.HttpStatus == 400 || pex.HttpStatus == 422)
                 && (pex.RawBody.Contains("chat_template_kwargs", StringComparison.OrdinalIgnoreCase)
-                    || pex.RawBody.Contains("enable_thinking", StringComparison.OrdinalIgnoreCase)))
+                    || pex.RawBody.Contains("enable_thinking", StringComparison.OrdinalIgnoreCase)
+                    // "Reasoning is mandatory for this endpoint and cannot be disabled."
+                    || (TakesReasoningField(BaseUrl) && $"{pex.Message} {pex.RawBody}".Contains("reasoning", StringComparison.OrdinalIgnoreCase))))
             {
                 SuppressThinking[key] = false;
                 RememberCapabilities();
@@ -407,7 +420,7 @@ public sealed class OpenAICompatEngine : LMMEngine
             }
             catch (LmmProviderException pex) when (useEffort
                 && (pex.HttpStatus == 400 || pex.HttpStatus == 422)
-                && $"{pex.Message} {pex.RawBody}".Contains("reasoning_effort", StringComparison.OrdinalIgnoreCase))
+                && $"{pex.Message} {pex.RawBody}".Contains(TakesReasoningField(BaseUrl) ? "reasoning" : "reasoning_effort", StringComparison.OrdinalIgnoreCase))
             {
                 HiddenThinking[key] = false;
                 RememberCapabilities();
@@ -454,6 +467,12 @@ public sealed class OpenAICompatEngine : LMMEngine
             CommonUtils.LogDiagnostic("llm-reasoning-model-detected",
                 $"model={Model} content_empty={string.IsNullOrWhiteSpace(reply.Response.Text)} finish={reply.FinishReason}; disabling thinking for later calls");
         }
+        else if (reply.HadReasoning && TakesReasoningField(BaseUrl) && StillThinks.TryAdd(key, 0))
+        {
+            // Says in the log whether turning it off worked, once for each model.
+            CommonUtils.LogDiagnostic("llm-thinking-still-on",
+                $"model={Model} tokens_out={reply.Response.OutputTokens} accepted={SuppressThinking.GetValueOrDefault(key)}; the model thinks although it was told not to");
+        }
 
         if (string.IsNullOrWhiteSpace(reply.Response.Text) && (reply.HadReasoning || reply.EncryptedReasoning))
         {
@@ -483,7 +502,14 @@ public sealed class OpenAICompatEngine : LMMEngine
         FillEmptyText(body["messages"]!.AsArray());
         body[UseMaxCompletionTokens.ContainsKey(parameterKey) ? "max_completion_tokens" : "max_tokens"] = maxTokens;
         if (!OmitTemperature.ContainsKey(parameterKey)) body["temperature"] = request.Temperature;
-        if (suppressThinking)
+        if (TakesReasoningField(BaseUrl))
+        {
+            // OpenRouter's own field. A run that sent it chat_template_kwargs instead
+            // still spent about 80% of its output on thinking nobody sees.
+            if (suppressThinking) body["reasoning"] = new JsonObject { ["enabled"] = false };
+            else if (lowEffort) body["reasoning"] = new JsonObject { ["effort"] = HiddenThinkingEffort };
+        }
+        else if (suppressThinking)
         {
             // vLLM / NVIDIA NIM chat templates read these; templates that don't
             // know a key ignore it.
@@ -493,7 +519,7 @@ public sealed class OpenAICompatEngine : LMMEngine
                 ["thinking"]        = false
             };
         }
-        if (lowEffort) body["reasoning_effort"] = HiddenThinkingEffort;
+        if (lowEffort && !TakesReasoningField(BaseUrl)) body["reasoning_effort"] = HiddenThinkingEffort;
 
         var bodyJson = body.ToJsonString();
         // Fail fast — see EnsureBodyUnderLimit. Compactor in LmmAgent.

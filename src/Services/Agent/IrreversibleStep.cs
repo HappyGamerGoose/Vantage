@@ -191,12 +191,12 @@ internal static class IrreversibleStep
         return text.Length - lastBreak - 1 > 0;
     }
 
-    private static IEnumerable<AgentAction> Steps(AgentAction action) =>
+    internal static IEnumerable<AgentAction> Steps(AgentAction action) =>
         action.Action.Trim().Equals("batch", StringComparison.OrdinalIgnoreCase)
             ? action.GetActionList("steps")
             : new[] { action };
 
-    private static IEnumerable<string> Labels(AgentAction step, string name, IReadOnlyList<UiControl> controls, Func<string?, string?, int?, string?>? elementName)
+    internal static IEnumerable<string> Labels(AgentAction step, string name, IReadOnlyList<UiControl> controls, Func<string?, string?, int?, string?>? elementName)
     {
         if (step.GetInt("control") is { } number && number >= 0 && number < controls.Count
             && controls[number].Role is var role && !role.Equals("edit", StringComparison.OrdinalIgnoreCase) && !role.Equals("text", StringComparison.OrdinalIgnoreCase))

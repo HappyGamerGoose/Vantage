@@ -1158,6 +1158,9 @@ public sealed class VantageACI
     // per-step budget tight — every call is synchronous and bounded by
     // an explicit timeout so a hung action can't stall the loop.
 
+    /// <summary>Apps this run found not to be installed.</summary>
+    internal MissingApps Missing { get; } = new();
+
     private async Task<ActionResult> DoLaunchAppAsync(AgentAction action, CancellationToken ct)
     {
         var executable = action.GetString("executable") ?? "";
@@ -1169,7 +1172,12 @@ public sealed class VantageACI
             timeoutMs: 8_000,
             ct: ct);
         if (!launch.Started)
-            return new ActionResult(ActionOutcome.Failed, $"launch failed for {executable}");
+        {
+            var miss = await Task.Run(() => WindowsAppManager.WhyNotStarted(executable), ct);
+            if (miss.Missing) Missing.Add(executable);
+            CommonUtils.LogDiagnostic("launch-miss", $"target={executable} missing={miss.Missing} similar={string.Join("; ", miss.Similar)}");
+            return new ActionResult(ActionOutcome.Failed, MissingApps.Explain(executable, miss));
+        }
         if (launch.Focused && launch.Window is { } window)
             return new ActionResult(ActionOutcome.Success,
                 $"launched and focused {executable} — window \"{window.Title}\"");
@@ -1761,7 +1769,8 @@ public sealed class VantageACI
     private ActionResult DoListWindows()
     {
         var result = _computerUse.ListWindows();
-        AddNote("list_windows:\n" + result);
+        ReplaceNote(WindowListNote, result);
+        _promptsSinceList = 0;
         return new ActionResult(ActionOutcome.Success, result);
     }
 
@@ -1769,7 +1778,34 @@ public sealed class VantageACI
     {
         var result = _computerUse.ObserveWindow(action.GetString("window_id"));
         if (result.Outcome == ActionOutcome.Success)
-            AddNote("get_window_state:\n" + result.Description);
+        {
+            ReplaceNote(WindowStateNote, result.Description);
+            _promptsSinceState = 0;
+        }
         return result;
+    }
+
+    // What windows were open and what one of them held is only true for a while.
+    // Kept like any other note, a window's id from half an hour before was sent
+    // again and again, though the window had long been closed.
+    private const string WindowListNote = "list_windows:\n";
+    private const string WindowStateNote = "get_window_state:\n";
+    private const int PromptsListIsShown = 5;
+    private const int PromptsStateIsShown = 2;
+    private int _promptsSinceList;
+    private int _promptsSinceState;
+
+    private void ReplaceNote(string kind, string text)
+    {
+        Notes.RemoveAll(note => note.StartsWith(kind, StringComparison.Ordinal));
+        AddNote(kind + text);
+    }
+
+    /// <summary>The notes for the next prompt, without window lists and window states that are out of date. Called once a turn.</summary>
+    internal List<string> NotesForPrompt(int count)
+    {
+        if (++_promptsSinceList > PromptsListIsShown) Notes.RemoveAll(note => note.StartsWith(WindowListNote, StringComparison.Ordinal));
+        if (++_promptsSinceState > PromptsStateIsShown) Notes.RemoveAll(note => note.StartsWith(WindowStateNote, StringComparison.Ordinal));
+        return Notes.TakeLast(count).ToList();
     }
 }

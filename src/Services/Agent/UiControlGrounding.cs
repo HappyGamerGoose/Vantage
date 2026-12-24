@@ -677,6 +677,43 @@ internal static class TextOnlyPolicy
         "on screen is a guess. Click a control by its number from FOREGROUND_CONTROLS, such as {\"action\":\"click\",\"control\":12}, " +
         "type into one with {\"action\":\"type\",\"control\":12,\"text\":\"…\"}, or use a keyboard shortcut.";
 
+    /// <summary>Refused this many times in a row, the run ends: 41 were, for 28 minutes, before the user stopped it.</summary>
+    public const int CoordinateStopAt = 6;
+
+    public const string NoPlaceRefusal =
+        " If this part of the task needs a place on the screen, such as drawing or dragging on a canvas, it cannot be done in this run. " +
+        "Do not try it another way: carry on with the rest of the task, list this part in not_done, or send `fail` if nothing is left.";
+
+    private static System.Text.RegularExpressions.Regex R(string pattern) => new(pattern,
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static readonly System.Text.RegularExpressions.Regex PaintApp = R(
+        @"\b(?:in|with|using|use|open|launch|start)\s+(?:the\s+)?(?:ms\s+|microsoft\s+)?paint\b(?:\s+app\b)?|\b(?:mspaint|gimp|krita|photoshop|inkscape|kolourpaint|pinta|paint\.net|pixelmator)\b");
+    private static readonly System.Text.RegularExpressions.Regex Draws = R(@"\b(?:draw|redraw|sketch|doodle|paint\s+(?:a|an|the|me|some|over))\b");
+    private static readonly System.Text.RegularExpressions.Regex DrawsThing = R(
+        @"\b(?:draw|redraw|sketch|doodle|paint)\s+(?:me\s+)?(?:a|an|the|some|two|three|four|five|it|this|that|\d+)\b(?:\s+\S+){0,4}?\s+" +
+        @"(?:lines?|circles?|squares?|rectangles?|triangles?|shapes?|stars?|hearts?|arrows?|pictures?|images?|charts?|graphs?|diagrams?|maps?|faces?|smiley|houses?|trees?|flowers?|logos?|cats?|dogs?|animals?|portraits?|landscapes?|sketch|cartoons?)\b");
+    // Programs and languages that make a picture from commands or controls.
+    private static readonly System.Text.RegularExpressions.Regex DrawnOtherwise = R(
+        @"\b(?:excel|google sheets|sheets|libreoffice|word|powerpoint|slides|python|matplotlib|javascript|html|svg|css|code|script|powershell|bash|latex|mermaid|chatgpt|gemini|copilot|canva)\b");
+    private static readonly System.Text.RegularExpressions.Regex SaysWithout = R(@"\bwithout\s+(?:any\s+)?(?:screenshots?|pictures?)\b");
+
+    /// <summary>
+    /// True when the task draws by hand, which only works by looking at the
+    /// screen. Everything else is tried: controls and keys reach most of it.
+    /// </summary>
+    public static bool DrawsByHand(string? goal)
+    {
+        if (string.IsNullOrWhiteSpace(goal) || SaysWithout.IsMatch(goal)) return false;
+        return PaintApp.IsMatch(goal) ? Draws.IsMatch(goal) : DrawsThing.IsMatch(goal) && !DrawnOtherwise.IsMatch(goal);
+    }
+
+    /// <summary>What the user is told when a drawing task cannot be seen through.</summary>
+    public static string CannotDraw(string why) =>
+        $"this task draws on the screen, which Vantage can only do by looking at it, and {why}. " +
+        "Choose a model that takes pictures, or another provider for this one, and send the task again. " +
+        "To have the rest done and the drawing left out, add \"without screenshots\" to the task";
+
     /// <summary>True when the action, or any step of a batch, aims at a screen position rather than a control.</summary>
     public static bool UsesCoordinates(AgentAction action)
     {

@@ -41,6 +41,8 @@ internal sealed class FactLedger
     private readonly HashSet<string> _readValues = new(StringComparer.Ordinal);
     private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _typedUnconfirmed = new(StringComparer.Ordinal);
+    private readonly List<(string Page, List<string> Passages)> _pages = new();
+    private const int MaxPages = 12;
     private bool _readingUnavailable;
 
     public IReadOnlyList<string> Notes => _notes;
@@ -75,6 +77,17 @@ internal sealed class FactLedger
         if (spelled.Count == 0) return output;
         return Number.Replace(output, match =>
             spelled.Contains(Canonical(match.Value.TrimEnd(',').Replace(",", string.Empty))) ? "#" : match.Value);
+    }
+
+    /// <summary>Where each of those numbers stands in the text.</summary>
+    internal static List<(int At, int Length)> ValuePositions(string text)
+    {
+        // Blanked rather than taken out, so that positions stay true.
+        var plain = UrlOrPath.Replace(text, match => new string(' ', match.Length));
+        return Number.Matches(plain)
+            .Where(match => ExtractValues(match.Value).Count > 0)
+            .Select(match => (match.Index, match.Value.TrimEnd(',').Length))
+            .ToList();
     }
 
     // 237.860 and 237.86 are the same number.
@@ -183,6 +196,24 @@ internal sealed class FactLedger
     }
 
     /// <summary>
+    /// Exact text of the window in front, given to a model that gets no
+    /// screenshot. Its values count as read, and for a web page the figures the
+    /// task asks about stay in view after the page is left.
+    /// </summary>
+    public void RecordWindowText(string text, string? windowTitle, bool isWebPage, string goal)
+    {
+        // A value typed without a source does not confirm itself by being on screen.
+        _readValues.UnionWith(ExtractValues(text).Keys.Where(key => !_typedUnconfirmed.ContainsKey(key)));
+        if (!isWebPage) return;
+        var passages = PageFigures.Find(text, goal);
+        if (passages.Count == 0) return;
+        var page = PageLabel(windowTitle);
+        _pages.RemoveAll(entry => entry.Page == page);
+        _pages.Add((page, passages));
+        if (_pages.Count > MaxPages) _pages.RemoveAt(0);
+    }
+
+    /// <summary>
     /// Command output stays a source for the whole run too, however many later
     /// commands push it out of the short list the action layer keeps.
     /// </summary>
@@ -262,8 +293,17 @@ internal sealed class FactLedger
 
     public string BuildPromptBlock()
     {
-        if (_read.Count == 0 && _notes.Count == 0) return string.Empty;
+        if (_read.Count == 0 && _notes.Count == 0 && _pages.Count == 0) return string.Empty;
         var sb = new StringBuilder();
+        if (_pages.Count > 0)
+        {
+            sb.AppendLine("SEEN_ON_PAGES (exact text around figures on web pages you had open; do not open a page again for a figure that is here):");
+            foreach (var (page, passages) in _pages)
+            {
+                sb.Append("  From \"").Append(page).AppendLine("\":");
+                foreach (var passage in passages) sb.Append("    - ").AppendLine(passage);
+            }
+        }
         if (_read.Count > 0)
         {
             sb.AppendLine("TEXT_READ (exact text from read_text, by page; take values from here, digit for digit, and do not read again what is already here):");
@@ -321,6 +361,24 @@ internal static class RequiredToolUse
             if (target is not null ? IsCalculatorWindow(target) : inCalculator) sums.Add(text.Trim());
         }
         return sums;
+    }
+
+    /// <summary>
+    /// What the Windows Calculator shows for a sum it has worked out, or null when
+    /// the window says anything else. The answer to every sum was in the window's
+    /// text the turn after it was typed, yet the next sum was refused until a
+    /// read_text had read it again, which held one run up for 24 steps.
+    /// </summary>
+    public static string? CalculatorAnswer(string windowText, string sum)
+    {
+        var text = Regex.Replace(windowText, @"\s+", " ");
+        var shown = Regex.Match(text, @"Expression is (?<sum>[^=]{1,200}=) Display is (?<answer>[-−]?\d[\d.,\u00A0\u202F]*(?:e[+-]?\d+)?)(?=\s|$)", RegexOptions.IgnoreCase);
+        if (!shown.Success) return null;
+        // The sum that was typed, not one from before it. A last clear or a Backspace leaves other numbers.
+        static List<string> Digits(string part) => Regex.Matches(part, @"\d[\d.,\u00A0\u202F]*").Select(number => Regex.Replace(number.Value, @"[^\d]", string.Empty).TrimStart('0')).ToList();
+        var typed = Digits(sum);
+        var expression = Digits(shown.Groups["sum"].Value);
+        return typed.Count > 0 && typed.All(expression.Contains) ? shown.Value : null;
     }
 
     /// <summary>

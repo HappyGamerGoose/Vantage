@@ -67,8 +67,11 @@ public sealed class Worker
     // screen-diff), we surface WHY it failed and what the world looks like
     // now, so the next iteration gets targeted guidance instead of
     // repeating the same mistake. Capped to 4 to keep the prompt compact.
-    private readonly Queue<string> _verificationFeedback = new();
+    private readonly Queue<(int Turn, string Text)> _verificationFeedback = new();
     private const int VerificationFeedbackKept = 4;
+    // Older feedback was about a state that has passed: "the answer has not been
+    // read" stayed in the prompt long after it had been.
+    private const int VerificationFeedbackTurns = 3;
     private const int InMemoryHistoryKept = 12;
     private const int VisionMaxLongestSide = 1152;
     private const int MaxConsecutiveRateLimits = 5;
@@ -307,9 +310,14 @@ public sealed class Worker
         return false;
     }
 
+    // Installing is asked about even with the questions switched off, unless the task says to.
+    private bool InstallsUnasked(RiskyStepInfo risky) =>
+        risky.Reasons.Contains(CommandRisk.SoftwareReason) && !SoftwareInstall.AskedFor(_goal);
+
     /// <summary>The model takes no images, so it works from what UI Automation reads instead.</summary>
     internal bool TextOnly => _textOnly;
     private bool _textOnly;
+    private string _whyBlind = "this model does not take pictures";
 
     /// <summary>
     /// Goes on without screenshots after the provider refused one. A model the
@@ -340,6 +348,44 @@ public sealed class Worker
     /// </summary>
     public async Task<ActionResult> StepAsync(string instruction, CancellationToken ct)
     {
+        _didNothing = null;
+        var finishedBefore = _taskContext.FinishedWork.Count;
+        var result = await TakeStepAsync(instruction, ct);
+        if (result.Outcome is ActionOutcome.Done or ActionOutcome.FailedFatal) return result;
+        if (_taskContext.FinishedWork.Count > finishedBefore) _progress.Clear();
+        switch (_progress.Record(_didNothing))
+        {
+            case ProgressGuard.Advice.Nudge:
+                AddFeedback(_progress.NudgeText());
+                CommonUtils.LogDiagnostic("worker-no-progress-nudge", $"turn={_turnCount} in_a_row={_progress.InARow} recent={_progress.InWindow}");
+                break;
+            case ProgressGuard.Advice.Stop:
+                CommonUtils.LogDiagnostic("worker-no-progress-stop", $"turn={_turnCount} in_a_row={_progress.InARow} recent={_progress.InWindow}");
+                _taskContext.RecordSystemEvent(_progress.StopText());
+                return new ActionResult(ActionOutcome.FailedFatal, _progress.StopText());
+        }
+        return result;
+    }
+
+    /// <summary>What to tell the user at the end about apps the task needed and this computer does not have.</summary>
+    internal string? MissingAppsNotice => _aci.Missing.Notice();
+
+    // Why this step had no effect, or null when it had one or nothing can be said.
+    private string? _didNothing;
+    private readonly ProgressGuard _progress = new();
+    private int _coordinateHolds;
+
+    private async Task<ActionResult> TakeStepAsync(string instruction, CancellationToken ct)
+    {
+        // Known from the start for a model that takes no pictures: said before
+        // anything is done, not after the part that could be done has taken hours.
+        if (_turnCount == 0 && _textOnly && TextOnlyPolicy.DrawsByHand(_goal))
+        {
+            _turnCount++;
+            CommonUtils.LogDiagnostic("worker-drawing-needs-sight", "turn=1");
+            return new ActionResult(ActionOutcome.FailedFatal, TextOnlyPolicy.CannotDraw(_whyBlind));
+        }
+
         // The user's own mouse and keyboard come first: while they are in use,
         // the run waits instead of taking a screenshot of a screen in motion.
         // The wait is not part of the step's timing.
@@ -502,6 +548,16 @@ public sealed class Worker
                 maxEntries: _textOnly ? TextOnlyMaxControls : 60);
             if (block.Length > 0) sbGen.AppendLine(block);
         }
+        // The answer to the last sum is in the window's text already, so no turn
+        // of the model's is spent on asking for it.
+        if (_calculatorSumUnread is { } unreadSum && RequiredToolUse.IsCalculatorWindow(worldState.ForegroundTitle)
+            && RequiredToolUse.CalculatorAnswer(await PageTextReader.ReadAsync(controlsWindow, TimeSpan.FromMilliseconds(WindowTextBudgetMs)), unreadSum) is { } sumAnswer)
+        {
+            _facts.RecordRead(new[] { sumAnswer }, worldState.ForegroundTitle);
+            _calculatorRead = true;
+            _calculatorSumUnread = null;
+            CommonUtils.LogDiagnostic("worker-calculator-answer-read", $"turn={_turnCount + 1}");
+        }
         // A turn that ended before its action ran, such as a refused repeat, left
         // its window's reading unchecked; check it before starting the next one.
         await FinishBackgroundScanAsync(ct);
@@ -521,6 +577,8 @@ public sealed class Worker
                 }
                 CommonUtils.LogDiagnostic("worker-window-ocr", $"turn={_turnCount + 1} chars={ocrText.Length} used={fromOcr}");
             }
+            if (!fromOcr)
+                _facts.RecordWindowText(SecretText.Redact(windowText), worldState.ForegroundTitle, BrowserPolicy.IsBrowserProcess(worldState.ForegroundProcess), _goal);
             var textBlock = TextOnlyPolicy.WindowTextBlock(windowText, worldState.ForegroundTitle, fromOcr);
             if (textBlock.Length > 0) sbGen.AppendLine(textBlock);
             ScanForInjection(windowText, worldState.ForegroundTitle ?? "the window in front");
@@ -604,8 +662,8 @@ public sealed class Worker
                 "select one exact returned window, then `get_window_state`. Do not repeat the same guess.");
         }
 
-        if (_aci.Notes.Count > 0)
-            sbGen.AppendLine($"Current Text Buffer = [{string.Join(",", _aci.Notes.TakeLast(8))}]");
+        if (_aci.NotesForPrompt(8) is { Count: > 0 } notes)
+            sbGen.AppendLine($"Current Text Buffer = [{string.Join(",", notes)}]");
         // Every note a tool added since the last turn: command output, window
         // lists, window trees and the clipboard can all carry planted orders.
         foreach (var note in _aci.TakeUnscannedNotes()) ScanForInjection(note, "tool output");
@@ -621,8 +679,9 @@ public sealed class Worker
         // reality: a small model that picks the wrong target gets
         // immediate, factual feedback rather than guessing for several
         // turns in a row.
+        while (_verificationFeedback.TryPeek(out var oldest) && oldest.Turn < _turnCount - VerificationFeedbackTurns) _verificationFeedback.Dequeue();
         if (_verificationFeedback.Count > 0)
-            sbGen.AppendLine($"VERIFICATION_FEEDBACK = [{string.Join(" | ", _verificationFeedback)}]");
+            sbGen.AppendLine($"VERIFICATION_FEEDBACK = [{string.Join(" | ", _verificationFeedback.Select(feedback => feedback.Text))}]");
 
         if (_textOnly) _generator.AddTextMessage(sbGen.ToString(), role: "user");
         else _generator.AddImageMessage(sbGen.ToString(), new[] { b64 }, role: "user");
@@ -678,6 +737,13 @@ public sealed class Worker
                 _generator.Messages.RemoveAt(_generator.Messages.Count - 1);
             SwitchToTextOnly();
             _turnCount++;
+            var whyBlind = pex.PictureScreeningDown ? "the provider is refusing pictures right now" : "this model does not take pictures";
+            _whyBlind = whyBlind;
+            if (TextOnlyPolicy.DrawsByHand(_goal))
+            {
+                CommonUtils.LogDiagnostic("worker-drawing-needs-sight", $"turn={_turnCount} status={pex.HttpStatus}");
+                return new ActionResult(ActionOutcome.FailedFatal, TextOnlyPolicy.CannotDraw(whyBlind));
+            }
             _taskContext.RecordSystemEvent(pex.PictureScreeningDown
                 ? "The provider cannot take images right now; the run goes on without screenshots"
                 : "The model does not accept images; the run goes on without screenshots");
@@ -722,6 +788,7 @@ public sealed class Worker
         if (planEmpty)
         {
             _emptyResponseStreak++;
+            _didNothing = "the model's reply was empty";
             _parseFailStreak = 0;
             _turnCount++;
             _taskContext.RecordSystemEvent("The prior model response was empty; no desktop action ran");
@@ -744,6 +811,7 @@ public sealed class Worker
         if (action is null)
         {
             _parseFailStreak++;
+            _didNothing = "the model's reply gave no action that could be used";
             _turnCount++;
             // A reply that ran into the token limit never reached its action.
             // Judged on what it had written so far, a long plan with a PowerShell
@@ -857,8 +925,16 @@ public sealed class Worker
         if (_textOnly && TextOnlyPolicy.UsesCoordinates(action))
         {
             CommonUtils.LogDiagnostic("worker-coordinates-held", $"turn={_turnCount + 1} action={action.Action}");
-            HoldAction(TextOnlyPolicy.CoordinateRefusal);
-            return new ActionResult(ActionOutcome.Success, TextOnlyPolicy.CoordinateRefusal);
+            if (++_coordinateHolds >= TextOnlyPolicy.CoordinateStopAt)
+            {
+                _turnCount++;
+                return new ActionResult(ActionOutcome.FailedFatal,
+                    $"stopped because {_coordinateHolds} steps in a row needed a place on the screen, such as drawing or dragging, and {_whyBlind}. " +
+                    "Choose a model that takes pictures, or another provider for this one, for that part of the task");
+            }
+            var coordinateRefusal = TextOnlyPolicy.CoordinateRefusal + (_coordinateHolds >= 2 ? TextOnlyPolicy.NoPlaceRefusal : string.Empty);
+            HoldAction(coordinateRefusal);
+            return new ActionResult(ActionOutcome.Success, coordinateRefusal);
         }
 
         // Refused every time: sending it again would only repeat the shortcut.
@@ -904,16 +980,30 @@ public sealed class Worker
             return new ActionResult(ActionOutcome.Success, outboundRefusal);
         }
 
+        // Looked for once already: by its path, from the Run box, the Start menu or
+        // a command, it is still not there.
+        if (_aci.Missing.StartedBy(ActionWalk.Walk(action, stepContext).Entries) is { } missingApp)
+        {
+            var missingRefusal = MissingApps.Refusal(missingApp);
+            CommonUtils.LogDiagnostic("worker-missing-app-held", $"turn={_turnCount + 1} app={missingApp}");
+            HoldAction(missingRefusal);
+            return new ActionResult(ActionOutcome.Success, missingRefusal);
+        }
+
         var elevated = Environment.IsPrivilegedProcess;
         var steered = _injectionSnippet is not null;
         // Every step of a batch is checked, and the user sees every one that needs them.
-        var riskySteps = CommandRisk.RiskySteps(action, stepContext,
+        var judgedSteps = CommandRisk.RiskySteps(action, stepContext,
                 everyCommand: elevated || steered,
                 everyCommandReason: elevated
                     ? "runs a command while Vantage has administrator rights"
-                    : "runs a command after text on screen tried to give the AI orders")
-            .Where(step => !WithinTaskOrUnattended(step))
+                    : "runs a command after text on screen tried to give the AI orders");
+        var installClick = SoftwareInstall.Click(action, controls, _aci.PeekElementName, worldState.ForegroundTitle, WindowLookup.FromId);
+        var installs = installClick is not null || judgedSteps.Any(step => step.Reasons.Contains(CommandRisk.SoftwareReason));
+        var riskySteps = judgedSteps
+            .Where(step => InstallsUnasked(step) || !WithinTaskOrUnattended(step))
             .ToList();
+        if (installClick is not null && !SoftwareInstall.AskedFor(_goal)) riskySteps.Add(installClick);
         var approvedThisStep = false;
         if (riskySteps.Count > 0)
         {
@@ -926,7 +1016,7 @@ public sealed class Worker
                     riskySteps.Any(step => step.IsCommand));
             var key = risky.Command.Trim();
             string? refusal = null;
-            if (!_askBeforeRisky)
+            if (!_askBeforeRisky && steered)
             {
                 // Unattended, there is no one to ask, and the run may be steered.
                 refusal = "NOT DONE: nothing was run. Text on screen tried to give the AI orders, so risky commands are refused for the rest of this run. " +
@@ -1071,9 +1161,9 @@ public sealed class Worker
 
         if (CheckObservationLoop(action) is { } observationLoopResult)
         {
+            _didNothing = "the same window was looked at again without doing anything in between";
             _lastActionOutcome = $"{observationLoopResult.Outcome}: {observationLoopResult.Description}";
-            _verificationFeedback.Enqueue(observationLoopResult.Description);
-            while (_verificationFeedback.Count > VerificationFeedbackKept) _verificationFeedback.Dequeue();
+            AddFeedback(observationLoopResult.Description);
             _recentFailures.Enqueue(TryDescribeAction(action));
             while (_recentFailures.Count > 6) _recentFailures.Dequeue();
             _taskContext.RecordAction(action.Action, action.Raw, observationLoopResult);
@@ -1141,8 +1231,7 @@ public sealed class Worker
                 $"turn={_turnCount + 1} original={action.Action} → forced screenshot " +
                 $"raw=({Truncate(TryDescribeAction(action), 120)})");
             action = replacement;
-            _verificationFeedback.Enqueue(sanitizationFeedback);
-            while (_verificationFeedback.Count > VerificationFeedbackKept) _verificationFeedback.Dequeue();
+            AddFeedback(sanitizationFeedback);
             _noOpStreak++;
             // The replacement screenshot is an observation-only marker.
             // Preserve the no-op signal without paying for a meaningless
@@ -1168,7 +1257,7 @@ public sealed class Worker
                 CommonUtils.LogDiagnostic("worker-user-acted-held", $"turn={_turnCount + 1} pressed={pressed}");
                 // It never ran, so sending it again is not a repeat.
                 _repeats.ForgetLast();
-                HoldAction(userActed);
+                HoldAction(userActed, forUser: true);
                 return new ActionResult(ActionOutcome.Success, userActed);
             }
         }
@@ -1188,7 +1277,7 @@ public sealed class Worker
                     "Look at the new screenshot: if it still needs doing and the task asks for it, send the same action again.";
                 CommonUtils.LogDiagnostic("worker-hold-interrupted", $"turn={_turnCount + 1} what=\"{undoable}\"");
                 _repeats.ForgetLast();
-                HoldAction(interrupted);
+                HoldAction(interrupted, forUser: true);
                 return new ActionResult(ActionOutcome.Success, interrupted);
             }
         }
@@ -1261,6 +1350,7 @@ public sealed class Worker
         }
         _lastActionOutcome = $"{result.Outcome}: {result.Description}";
         if (result.Outcome == ActionOutcome.Success) _clipboardIsOurs = clipboard.OursAfter;
+        if (installs && result.Outcome == ActionOutcome.Success) _aci.Missing.InstallStarted();
 
         // Grounding was already measured separately inside _aci.ExecuteAsync
         // when it ran, but most actions don't ground — leave at 0 then.
@@ -1349,26 +1439,22 @@ public sealed class Worker
                 {
                     fb += " CALIBRATION: you said high confidence but the world didn't change. " +
                           "Drop confidence to low and verify the target with a fresh screenshot before retrying.";
-                    _verificationFeedback.Enqueue(fb);
-                    while (_verificationFeedback.Count > VerificationFeedbackKept) _verificationFeedback.Dequeue();
+                    AddFeedback(fb);
                     CommonUtils.LogDiagnostic("worker-self-critique-mismatch",
                         $"turn={_turnCount + 1} predicted={Truncate(predicted, 120)} confidence=high reason={Truncate(verdict.Reason, 160)}");
                 }
                 else
                 {
-                    _verificationFeedback.Enqueue(fb);
-                    while (_verificationFeedback.Count > VerificationFeedbackKept) _verificationFeedback.Dequeue();
+                    AddFeedback(fb);
                 }
             }
             else
             {
                 // The model didn't include expected_state — gentle nudge to start.
-                _verificationFeedback.Enqueue(
+                AddFeedback(
                     "PROMPT_HINT: please include `expected_state` (predicted outcome) and `confidence` in every action. " +
                     "The verifier checks your prediction against actual state; mismatched predictions get fed back so you can recalibrate.");
-                while (_verificationFeedback.Count > VerificationFeedbackKept) _verificationFeedback.Dequeue();
-                _verificationFeedback.Enqueue(fb);
-                while (_verificationFeedback.Count > VerificationFeedbackKept) _verificationFeedback.Dequeue();
+                AddFeedback(fb);
             }
             _noOpStreak++;
             CommonUtils.LogDiagnostic("worker-verification-failed",
@@ -1379,7 +1465,7 @@ public sealed class Worker
         }
         else
         {
-            if (!actionWasSanitized && !userTookOver)
+            if (!actionWasSanitized && !userTookOver && !outcomeFailed)
             {
                 // Reset on every verified success, including actions that
                 // supplied expected_state. Previously those successes left
@@ -1399,11 +1485,10 @@ public sealed class Worker
         // (e.g. model is hallucinating targets).
         if (_noOpStreak >= 5)
         {
-            _verificationFeedback.Enqueue(
+            AddFeedback(
                 "RECOVERY_NUDGE: 5 consecutive actions did not visibly change state. " +
                 "Call `list_windows`, choose exactly one returned window, then `get_window_state`. " +
                 "Use a returned element index or stop if no safe target is available.");
-            while (_verificationFeedback.Count > VerificationFeedbackKept) _verificationFeedback.Dequeue();
         }
         if (_noOpStreak >= 10
             && result.Outcome is not ActionOutcome.Done and not ActionOutcome.FailedFatal)
@@ -1427,11 +1512,10 @@ public sealed class Worker
             CommonUtils.LogDiagnostic("worker-grounding-loop",
                 $"turn={_turnCount + 1} target=\"{_aci.LastGroundDescription}\" " +
                 $"consecutive_failures={_aci.ConsecutiveGroundFailures}");
-            _verificationFeedback.Enqueue(
+            AddFeedback(
                 $"GROUNDING_LOOP: the grounding LLM returned no coordinates twice in a row for \"{_aci.LastGroundDescription}\". " +
                 "The target isn't where you thought. Use a FOREGROUND_CONTROLS number or a keyboard shortcut, or `launch_app` if the app is absent. " +
                 "Stop guessing click coordinates — they keep failing.");
-            while (_verificationFeedback.Count > VerificationFeedbackKept) _verificationFeedback.Dequeue();
             // Reset the counter so the next step starts fresh. The next
             // generator call will see the GROUNDING_LOOP feedback and plan
             // a screenshot-or-hotkey action instead of another failed click.
@@ -1483,6 +1567,12 @@ public sealed class Worker
                         : $"verification did not confirm progress: {verdict.Reason}")
                 : result;
         _taskContext.RecordAction(action.Action, action.Raw, taskResult);
+        if (!userTookOver)
+        {
+            if (taskResult.Outcome == ActionOutcome.Failed) _didNothing = taskResult.Description;
+            else if (action.Action.Equals("read_text", StringComparison.OrdinalIgnoreCase) && !foundNewText) _didNothing = "read_text found nothing that had not been read before";
+            else _coordinateHolds = 0;
+        }
         if (userTookOver)
         {
             _taskContext.RecordSystemEvent(UserTookOverException.Feedback);
@@ -1557,11 +1647,18 @@ public sealed class Worker
         }
     }
 
-    /// <summary>Ends the turn with no desktop action and tells the model why.</summary>
-    private void HoldAction(string reason)
+    private void AddFeedback(string text)
     {
-        _verificationFeedback.Enqueue(reason);
+        _verificationFeedback.Enqueue((_turnCount, text));
         while (_verificationFeedback.Count > VerificationFeedbackKept) _verificationFeedback.Dequeue();
+    }
+
+    /// <summary>Ends the turn with no desktop action and tells the model why.</summary>
+    /// <param name="forUser">Held because the user was at the mouse or keyboard, which is no fault of the run's.</param>
+    private void HoldAction(string reason, bool forUser = false)
+    {
+        if (!forUser) _didNothing = reason;
+        AddFeedback(reason);
         _lastActionOutcome = "Success: action held back";
         _taskContext.RecordSystemEvent(reason);
         _turnCount++;

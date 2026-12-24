@@ -218,7 +218,8 @@ public sealed partial class MainWindow
             if (result.Outcome == ActionOutcome.FailedFatal
                 && string.IsNullOrWhiteSpace(assistantMessage.Text))
             {
-                assistantMessage.AppendText($"\n\n[Agent aborted] {result.Description}");
+                var why = result.Description;
+                assistantMessage.AppendText($"\n\n[Agent aborted] {(why.Length > 0 ? char.ToUpperInvariant(why[0]) + why[1..] : why)}");
             }
         }
         catch (OperationCanceledException)

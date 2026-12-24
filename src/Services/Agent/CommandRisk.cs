@@ -30,6 +30,7 @@ internal static class CommandRisk
     internal const string UncheckedPasteReason = "pastes text that Vantage could not read first";
     internal const string SystemFilesReason = "changes Windows or program files";
     internal const string OverwriteReason = "replaces an existing file that the task never names";
+    internal const string SoftwareReason = "installs software";
     internal const string VantageFilesReason = "changes Vantage's own settings or files";
 
     private sealed record Rule(string Reason, Regex Pattern, string[] IntentWords);
@@ -142,6 +143,12 @@ internal static class CommandRisk
             R(Names(@"setx(?:\.exe)?") + @"|SetEnvironmentVariable\s*\([^)]*['""](?:User|Machine)['""]|EnvironmentVariableTarget\]::(?:User|Machine)"),
             new[] { "environment", "variable", "path" }),
         new(ScriptReason, ScriptRun, new[] { "script", "install", "setup", "run" }),
+        // Programs and Store apps, and what adds them to Windows. Listing or searching passes.
+        new(SoftwareReason,
+            R(@"(?<![\w-])(?:winget|choco|chocolatey|scoop)(?:\.exe)?['""]?\s+(?:install|import|upgrade|update)\b" +
+              @"|" + Names("Add-AppxPackage|Add-AppPackage|Add-AppxProvisionedPackage|Add-AppProvisionedPackage|Install-Package|Install-Module|Install-Script|Install-PSResource|Install-WindowsFeature|Enable-WindowsOptionalFeature|Add-WindowsCapability") +
+              @"|(?<![\w-])msiexec(?:\.exe)?\b[^\n;|]*\s/(?:i|package|a|j[um]?)\b"),
+            new[] { "install", "update", "upgrade", "package", "download" }),
         new(VantageFilesReason, VantageFiles, Array.Empty<string>()),
         // Ending Vantage mid-run skips the end of the run, where changed settings are put back.
         new("stops Vantage itself",

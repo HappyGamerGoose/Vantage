@@ -87,6 +87,7 @@ public sealed class AgentS3
                 {
                     // A claim of success must not hide skipped steps or values nothing could confirm.
                     var finished = DonePolicy.FinishedLine(step, _worker.NotDone, _worker.UnconfirmedValues);
+                    if (_worker.MissingAppsNotice is { } missing) finished += "\n\n" + missing;
                     // A steered model's answer can carry a message from whoever planted the orders.
                     if (_worker.InjectionNotice is { } notice) finished += "\n\n" + notice;
                     // The hook reads the outcome from how the text starts, so the answer goes last.
@@ -98,6 +99,8 @@ public sealed class AgentS3
                 if (result.Outcome == ActionOutcome.FailedFatal)
                 {
                     _hooks.OnRunFinished($"failed at step {step}: {result.Description}" +
+                        // Not twice, when that is why it ended.
+                        (_worker.MissingAppsNotice is { } absent && !result.Description.Contains("not installed", StringComparison.Ordinal) ? "\n\n" + absent : string.Empty) +
                         (_worker.InjectionNotice is { } notice ? "\n\n" + notice : string.Empty));
                     return result;
                 }
