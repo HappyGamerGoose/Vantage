@@ -23,7 +23,8 @@ if (-not $resolvedPublish.StartsWith($resolvedRoot, [System.StringComparison]::O
 }
 
 if (Test-Path -LiteralPath $publishDir) {
-    Remove-Item -LiteralPath $publishDir -Recurse -Force
+    # The folder itself stays: a program started from it may still hold it open.
+    Get-ChildItem -LiteralPath $publishDir -Force | Remove-Item -Recurse -Force
 }
 
 New-Item -ItemType Directory -Path $publishDir -Force | Out-Null

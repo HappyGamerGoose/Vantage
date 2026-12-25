@@ -868,6 +868,27 @@ public sealed class WindowsAutomationService
         }
     }
 
+    /// <summary>Turns the mouse wheel over the middle of the window in front.</summary>
+    public static void ScrollFrontWindow(int delta)
+    {
+        var (x, y) = GetWindowRect(Vantage.Common.NativeInterop.GetForegroundWindow(), out var rect) && rect.Right > rect.Left && rect.Bottom > rect.Top
+            ? ((rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2)
+            : (0, 0);
+        if (x == 0 && y == 0) throw new InvalidOperationException("there is no window in front to scroll");
+        var scale = GetPrimaryMonitor().LogicalToPhysicalScale;
+        Scroll(delta, (int)Math.Round(x / scale), (int)Math.Round(y / scale));
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowRect
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(IntPtr hWnd, out WindowRect rect);
+
     /// <summary>
     /// Positive delta scrolls up, negative down. Wheel delta of 120 equals
     /// one notch on a standard mouse wheel. Coordinates are LOGICAL.

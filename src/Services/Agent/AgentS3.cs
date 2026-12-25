@@ -86,7 +86,7 @@ public sealed class AgentS3
                 if (result.Outcome == ActionOutcome.Done)
                 {
                     // A claim of success must not hide skipped steps or values nothing could confirm.
-                    var finished = DonePolicy.FinishedLine(step, _worker.NotDone, _worker.UnconfirmedValues);
+                    var finished = DonePolicy.FinishedLine(step, _worker.NotDone, _worker.UnconfirmedValues, _worker.OpenParts);
                     if (_worker.MissingAppsNotice is { } missing) finished += "\n\n" + missing;
                     // A steered model's answer can carry a message from whoever planted the orders.
                     if (_worker.InjectionNotice is { } notice) finished += "\n\n" + notice;

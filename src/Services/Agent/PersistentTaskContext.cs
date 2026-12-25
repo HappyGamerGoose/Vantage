@@ -569,12 +569,54 @@ internal static class SavedFileTitle
         return BareFileName.IsMatch(text) ? text : null;
     }
 
+    private static readonly Regex FullPath = new(@"^(?:[A-Za-z]:|\\\\[^\\/:*?""<>|]+)\\(?:[^\\/:*?""<>|\r\n]+\\)*(?<name>[^\\/:*?""<>|\r\n]+\.\w{1,8})$", RegexOptions.Compiled);
+
+    internal static bool IsFullPath(string? path) => path is not null && FullPath.IsMatch(path);
+
+    /// <summary>The full path to a file that this action types, as into a save dialog, or null.</summary>
+    internal static string? PathTyped(AgentAction action)
+    {
+        if (action.Action.Trim().Equals("batch", StringComparison.OrdinalIgnoreCase))
+            return action.GetActionList("steps").Select(PathTyped).LastOrDefault(path => path is not null);
+        if (action.Action.Trim().ToLowerInvariant() is not ("type" or "type_text")) return null;
+        var text = action.GetString("text")?.Trim().Trim('"') ?? string.Empty;
+        return FullPath.IsMatch(text) ? text : null;
+    }
+
+    private static readonly Regex UnsavedWindow = new(@"""(?<title>\*[^""]+)""$", RegexOptions.Compiled);
+
+    /// <summary>
+    /// The titles of windows that say their text is not saved. Figures typed into a
+    /// new Notepad document were left there for good when the run went on to a browser.
+    /// </summary>
+    internal static List<string> Unsaved(IEnumerable<string> windows) =>
+        windows.Select(window => UnsavedWindow.Match(window)).Where(match => match.Success).Select(match => match.Groups["title"].Value).ToList();
+
+    /// <summary>True when the action puts text into a window, by typing or pasting.</summary>
+    internal static bool PutsText(AgentAction action) => action.Action.Trim().ToLowerInvariant() switch
+    {
+        "batch" => action.GetActionList("steps").Any(PutsText),
+        "type" or "type_text" or "type_window_text" or "set_value" => true,
+        _ => IrreversibleStep.LeavesTyped(action),
+    };
+
     /// <summary>The file's name when the title shows a file with no unsaved changes.</summary>
     internal static string? SavedName(string? title)
     {
         if (string.IsNullOrWhiteSpace(title)) return null;
         var match = ShellDialect.FileTitle.Match(title.Trim());
         return match.Success && match.Groups["unsaved"].Length == 0 ? match.Groups["name"].Value : null;
+    }
+
+    /// <summary>The one file among these that this Notepad window shows, with unsaved changes or without, or null.</summary>
+    internal static string? FileOfRun(string? title, IEnumerable<string> paths)
+    {
+        if (title is null || !title.TrimEnd().EndsWith(" - Notepad", StringComparison.OrdinalIgnoreCase)) return null;
+        var match = ShellDialect.FileTitle.Match(title.Trim());
+        if (!match.Success) return null;
+        // The title has no folder, so of two files with one name it could be either.
+        var same = paths.Where(path => Path.GetFileName(path).Equals(match.Groups["name"].Value, StringComparison.OrdinalIgnoreCase)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        return same.Count == 1 ? same[0] : null;
     }
 
     /// <summary>
@@ -592,4 +634,45 @@ internal static class SavedFileTitle
             ? name
             : null;
     }
+}
+
+/// <summary>
+/// The windows that hold text this run put there and has not saved. Notepad brings
+/// back old unsaved tabs when it opens, and those are the user's own: only a window
+/// that was in front right after the run typed counts.
+/// </summary>
+internal sealed class UnsavedWork
+{
+    private readonly HashSet<string> _own = new(StringComparer.Ordinal);
+    private HashSet<string>? _before;
+    private string? _latest;
+
+    /// <summary>The titles of those windows now, from the open windows and the one in front.</summary>
+    /// <param name="justSaved">The name of the file that was saved since the last look, or null.</param>
+    public List<string> Update(IEnumerable<string> windows, string? front, bool justTyped, string? justSaved)
+    {
+        var unsaved = SavedFileTitle.Unsaved(windows);
+        _before ??= unsaved.ToHashSet(StringComparer.Ordinal);
+        if (justSaved is not null)
+        {
+            // Text without a name got one now. Saving another file saves nothing here: a table
+            // put in the right order was forgotten as soon as the next file was written.
+            if (_latest is not null && FileIn(_latest) is null) _own.Remove(_latest);
+            _own.RemoveWhere(title => justSaved.Equals(FileIn(title), StringComparison.OrdinalIgnoreCase));
+            _latest = null;
+        }
+        if (justTyped && unsaved.FirstOrDefault(title => IsTitle(title, front)) is { } typedInto && !_before.Contains(typedInto))
+        {
+            _own.Add(typedInto);
+            _latest = typedInto;
+        }
+        return unsaved.Where(_own.Contains).ToList();
+    }
+
+    // The file's name in "*moon.csv - Notepad". A document that was never saved has none.
+    private static string? FileIn(string title) => ShellDialect.FileTitle.Match(title) is { Success: true } file ? file.Groups["name"].Value : null;
+
+    /// <summary>Whether a title from the list of windows, which cuts long ones short, is this one.</summary>
+    public static bool IsTitle(string listed, string? title) =>
+        title is not null && (listed.EndsWith('…') ? title.StartsWith(listed.TrimEnd('…'), StringComparison.Ordinal) : title == listed);
 }

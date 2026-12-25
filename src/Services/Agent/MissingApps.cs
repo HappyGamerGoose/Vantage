@@ -111,11 +111,23 @@ internal sealed class MissingApps
         "Do not look for it another way, and do not install it or use another app in its place unless the task says so. " +
         "Carry on with the parts of the task that do not need it and list the rest in not_done, or send `fail` if nothing is left.";
 
+    private static readonly Regex TextFile = R(@"^(?:[a-z]:|\\)[\\/][^"":\n]*\.(?:csv|tsv|txt|md|log|json|xml|ini|ya?ml)$");
+
+    /// <summary>
+    /// Another way to see a text file whose app does not show it. Opening a table
+    /// started LibreOffice in the middle of its own update, and it was launched
+    /// twice more to the same end.
+    /// </summary>
+    internal static string ReadAsText(string target) =>
+        TextFile.IsMatch(target.Trim().Trim('"', '\'')) ? $" Do not launch it again. To see what is in it, launch notepad.exe \"{target.Trim().Trim('"', '\'')}\"." : string.Empty;
+
     /// <summary>What a launch that did not work tells the model.</summary>
     public static string Explain(string target, LaunchMiss miss)
     {
         var name = target.Trim().Trim('"', '\'');
-        if (!miss.Missing) return $"launch failed for {name}: it is on this {ShellDialect.Computer}, but it did not start";
+        if (!miss.Missing)
+            return $"launch failed for {name}: it is on this {ShellDialect.Computer}, but it did not start." +
+                (IsPath(name) && !Program.IsMatch(name) ? " The app that opens such files may be missing, or busy updating itself." : string.Empty) + ReadAsText(name);
         var similar = miss.Similar.Count == 0 ? string.Empty
             : $" Installed apps with a similar name: {string.Join("; ", miss.Similar)}. Start one only if it is the app the task means.";
         if (IsPath(name))

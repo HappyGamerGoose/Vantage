@@ -182,7 +182,7 @@ public static class CommonUtils
     }
 
     /// <summary>Index of the brace closing the object at <paramref name="start"/>, or -1.</summary>
-    private static int FindObjectEnd(string text, int start)
+    internal static int FindObjectEnd(string text, int start)
     {
         var depth = 0;
         var inString = false;
@@ -224,6 +224,10 @@ public static class CommonUtils
             return $"its JSON is invalid ({ex.Message.Split(". Path")[0]})";
         }
     }
+    /// <summary>Whether a reply says anything before its action, in the tags asked for or as a field of the action.</summary>
+    public static bool SaysWhy(string reply) =>
+        System.Text.RegularExpressions.Regex.IsMatch(reply, @"<thoughts>\s*[^\s<]|""(?:thoughts?|intent|reasoning)""\s*:\s*""[^""]", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
     /// <summary>
     /// Split a response into (thoughts, answer) sections. Returns the
     /// full text as `answer` and empty `thoughts` on parse failure.

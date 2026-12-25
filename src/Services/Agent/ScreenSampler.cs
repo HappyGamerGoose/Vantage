@@ -171,6 +171,36 @@ internal static class BrowserPolicy
     public static bool GoalAllowsCurrentTab(string? goal) =>
         goal is not null && CurrentTabPhrases.Any(phrase => goal.Contains(phrase, StringComparison.OrdinalIgnoreCase));
 
+    private static readonly System.Text.RegularExpressions.Regex BrowserInGoal = new(
+        @"\b(?:[Ii]n|[Ww]ith|[Uu]se|[Uu]sing|[Oo]pen|[Ll]aunch|[Ss]tart|[Tt]hrough|[Vv]ia)\s+(?:the\s+)?(?:(?:[Gg]oogle|[Mm]icrosoft|[Mm]ozilla)\s+)?" +
+        @"(?<name>[Cc]hrome|[Ff]irefox|[Vv]ivaldi|Edge|Brave|Opera)\b", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex Declined = new(
+        @"\b(?:not|don'?t|don’t|never|without|avoid|instead of|rather than)\b[^.;,\n]{0,20}$",
+        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    /// <summary>
+    /// The one browser the task says to use, as its process is called, or null. A bare
+    /// address opens in the browser Windows prefers: told to use Chrome, a run read
+    /// four of its five articles in Edge.
+    /// </summary>
+    public static string? BrowserNamedIn(string? goal)
+    {
+        if (string.IsNullOrEmpty(goal)) return null;
+        var named = BrowserInGoal.Matches(goal)
+            .Where(match => !Declined.IsMatch(goal[..match.Index]))
+            .Select(match => match.Groups["name"].Value.ToLowerInvariant() is var name && name == "edge" ? "msedge" : name)
+            .Distinct().ToList();
+        return named.Count == 1 ? named[0] : null;
+    }
+
+    /// <summary>
+    /// A small box of the browser over the page, such as Chrome's site information.
+    /// It has a few buttons, no address bar and only the site's name for a title.
+    /// </summary>
+    public static bool IsBrowserBox(string? process, string? title, IReadOnlyList<UiControl> controls) =>
+        IsBrowserProcess(process) && !string.IsNullOrWhiteSpace(title) && !title.Contains(" - ", StringComparison.Ordinal) && !IsBlankTab(title)
+        && controls.Count is > 0 and <= 12 && !controls.Any(control => control.Role is "edit" or "tab-item");
+
     public static bool IsBlankTab(string? windowTitle) =>
         windowTitle is not null
         && (windowTitle.StartsWith("new tab", StringComparison.OrdinalIgnoreCase)
@@ -261,11 +291,13 @@ internal static class DonePolicy
     }
 
     /// <summary>The run's result line. The hook reads the outcome from how it starts.</summary>
-    public static string FinishedLine(int steps, IReadOnlyList<string> notDone, IReadOnlyList<string> unconfirmed)
+    /// <param name="open">Parts of the task that the check of the finished work could not confirm.</param>
+    public static string FinishedLine(int steps, IReadOnlyList<string> notDone, IReadOnlyList<string> unconfirmed, IReadOnlyList<string>? open = null)
     {
         var problems = new List<string>();
         if (notDone.Count > 0) problems.Add($"these parts were not done: {string.Join("; ", notDone)}");
         if (unconfirmed.Count > 0) problems.Add($"these values could not be confirmed and may be wrong: {string.Join(", ", unconfirmed)}");
+        if (open is { Count: > 0 }) problems.Add($"a check of the finished work could not confirm these parts: {string.Join("; ", open)}");
         return problems.Count == 0
             ? $"done in {steps} steps"
             : $"needs review: finished in {steps} steps, but {string.Join(", and ", problems)}";
@@ -341,6 +373,32 @@ internal static class SettlePolicy
             return new SettlePlan(budget, PageQuietMs);
         return new SettlePlan(budget);
     }
+
+    /// <summary>
+    /// The same plan without a wait that is over already. A launch that brought its
+    /// window up, and a step that waited for its own result, have nothing left to
+    /// react: Calculator, in front from the start, was watched for 1.5 s five times.
+    /// </summary>
+    public static SettlePlan AfterResult(AgentAction action, SettlePlan plan, bool launchIsUp)
+    {
+        if (plan.NoChangeBudgetMs == 0) return plan;
+        var last = action.Action.Trim().Equals("batch", StringComparison.OrdinalIgnoreCase)
+            ? action.GetActionList("steps").LastOrDefault() ?? action
+            : action;
+        var name = last.Action.Trim().ToLowerInvariant();
+        if (name == "read_text" || last.GetBool("read_answer", false) || last.GetBool("save_as", false)) return new SettlePlan(ReadyMs);
+        return name == "launch_app" && launchIsUp ? new SettlePlan(LaunchedMs) : plan;
+    }
+
+    /// <summary>
+    /// Whether a launch is over. A page can be read as soon as its window is in front,
+    /// but under the title it had before, that is still the page opened earlier.
+    /// </summary>
+    public static bool IsUp(bool isPage, bool readable, string? titleBefore, string titleNow) =>
+        readable && (!isPage || titleBefore != titleNow);
+
+    private const int ReadyMs = 80;
+    private const int LaunchedMs = 300;
 
     internal static bool OpensUrl(AgentAction action)
     {

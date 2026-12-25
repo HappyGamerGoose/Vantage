@@ -111,13 +111,62 @@ public sealed class Worker
     private string _lastTargetKey = "";
     private int _sameTargetCount;
     private readonly RepeatGuard _repeats = new();
+    // The model is repeating itself, so its next reply is asked for differently.
+    private const double LoopBreakTemperature = 0.7;
+    private const int DropRepeatsAt = 3;
+    private bool _breakLoop;
+    private bool _justScrolled;
+    private readonly ScrollReach _scrollReach = new();
+    private string _lastWindowText = "";
+    private readonly MissingPages _missingPages = new();
+    private readonly OpenAgain _openAgain = new();
+    private readonly ReplyLines _replyLines = new();
+    private bool _doneHeldForOpening;
+    private int _wrongSumsHeld;
+    // Why the run is about to end. Set once it is stuck: it then gets one reply to report.
+    private string? _endingReason;
+    private readonly HashSet<string> _searchedFor = new(StringComparer.OrdinalIgnoreCase);
+    // Files this run saved: where each went, and how often it was held against the task.
+    private readonly Dictionary<string, string> _savedPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _savedFileChecks = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaxSavedFileChecks = 2;
+    private string? _pathTyped;
+    private string? _savedInStep;
+    // What each of them held when it was checked, to tell a correction from the next file.
+    private readonly Dictionary<string, string> _savedTexts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly UnsavedWork _unsavedWork = new();
+    private bool _justPutText;
+    private List<string> _unsaved = new();
+    private bool _doneHeldForUnsaved;
+    private int _repliesWithoutWhy;
+    private const int RepliesWithoutWhyAllowed = 2;
+    // Pages that never got a title of their own, such as a plain text file, are waited for once.
+    private readonly HashSet<string> _untitledPages = new(StringComparer.Ordinal);
+    private const int PageLoadBudgetMs = 4_000;
     private bool _doneRechecked;
     private readonly FactLedger _facts = new();
     private string? _lastForegroundTitle;
     private string _earlierConversation = "";
     private readonly HashSet<string> _heldFinishedFileText = new(StringComparer.Ordinal);
     private bool _calculatorRead;
+    private bool _sumsInPowerShell;
+    private IntPtr _windowAtStart;
+    private readonly PagesRead _pagesRead = new();
+    private readonly Dictionary<string, int> _wrongResultsHeld = new(StringComparer.OrdinalIgnoreCase);
+    private bool _sumInCommandHeld;
+    private bool _typedFileHeld;
+    private OwnerText _owner = new(null, Array.Empty<string>(), Array.Empty<string>());
+    private const int MaxWrongResultHolds = 2;
+    private bool _sentDone;
+    private bool _reopened;
+    private bool _toldAllSaved;
+    private string? _reportHeld;
+    private string? _wrongReport;
+    private bool _windowAtStartUsed;
+    private bool _sumsInCalculator;
     private bool _doneHeldForCalculator;
+    private bool _settingsSeen;
+    private bool _doneHeldForSettings;
     private string? _calculatorSumUnread;
     private string _lastActionProblem = "";
     private bool _lastReplyCutOff;
@@ -144,7 +193,15 @@ public sealed class Worker
     /// <summary>Parts of the task the model said it could not do, to report at the end.</summary>
     internal IReadOnlyList<string> NotDone { get; private set; } = Array.Empty<string>();
 
+    /// <summary>Parts of the task that the check of the finished work left open, to report at the end.</summary>
+    internal IReadOnlyList<string> OpenParts => _wrongReport is null
+        ? FinalCheck.ForUser(_selfCheck.Open)
+        : FinalCheck.ForUser(_selfCheck.Open).Append($"the message below (looks wrong: {_wrongReport})").ToList();
+
     private bool _doneStepsChecked;
+    private readonly SelfCheck _selfCheck = new();
+    private readonly RunRecord _record = new();
+    private const int MaxCheckedFiles = 8;
 
     public List<string> WorkerHistory { get; } = new();
     public List<string> Reflections { get; } = new();
@@ -270,7 +327,10 @@ public sealed class Worker
         var finished = await Task.WhenAny(scan, Task.Delay(BackgroundScanWaitMs, ct));
         ct.ThrowIfCancellationRequested();
         if (finished == scan && scan.Status == TaskStatus.RanToCompletion)
+        {
             ScanForInjection(scan.Result, _backgroundScanSource);
+            _record.Showed(FactLedger.PageLabel(_backgroundScanSource), SecretText.Redact(scan.Result), _goal);
+        }
         else
             CommonUtils.LogDiagnostic("worker-scan-late", $"turn={_turnCount + 1}");
     }
@@ -327,7 +387,7 @@ public sealed class Worker
     {
         _textOnly = true;
         _aci.TextOnly = true;
-        _generator.AddSystemPrompt(_generator.SystemPrompt + ShellDialect.Localize(PROCEDURAL_MEMORY.TEXT_ONLY_RULES));
+        _generator.AddSystemPrompt(PROCEDURAL_MEMORY.WithoutPointing(_generator.SystemPrompt) + ShellDialect.Localize(PROCEDURAL_MEMORY.TEXT_ONLY_RULES));
         _generator.DropImages();
         _reflector.DropImages();
     }
@@ -339,6 +399,7 @@ public sealed class Worker
         _aci.SetTaskGoal(instruction);
         _goal = instruction;
         _earlierConversation = earlierConversation ?? "";
+        _owner = OwnerText.ForThisPc($"{instruction}\n{_earlierConversation}");
     }
 
     /// <summary>
@@ -349,22 +410,48 @@ public sealed class Worker
     public async Task<ActionResult> StepAsync(string instruction, CancellationToken ct)
     {
         _didNothing = null;
+        _sentDone = false;
         var finishedBefore = _taskContext.FinishedWork.Count;
+        var ending = _endingReason;
         var result = await TakeStepAsync(instruction, ct);
-        if (result.Outcome is ActionOutcome.Done or ActionOutcome.FailedFatal) return result;
+        if (result.Outcome is ActionOutcome.Done) return result;
+        // A provider asking for a pause has not used up the last reply.
+        if (ending is not null && _endingReason is not null && _consecutiveRateLimits == 0)
+            return new ActionResult(ActionOutcome.FailedFatal, LastReport.Ending(ending, _taskContext.FinishedWork, LastReport.Found(_facts.Evidence(), _searchedFor)));
+        if (result.Outcome is ActionOutcome.FailedFatal || _endingReason is not null) return result;
         if (_taskContext.FinishedWork.Count > finishedBefore) _progress.Clear();
+        // Finishing is not going round in circles, and a finish held back says what to correct.
+        // One was held back for a value, counted as the twentieth step without progress, and
+        // the run ended with four parts that nobody could put right any more.
+        if (_sentDone) return result;
         switch (_progress.Record(_didNothing))
         {
             case ProgressGuard.Advice.Nudge:
                 AddFeedback(_progress.NudgeText());
+                // Told the same thing in the same way, a model sends the same reply.
+                if (_progress.InARow >= ProgressGuard.NudgeInARow) _breakLoop = true;
                 CommonUtils.LogDiagnostic("worker-no-progress-nudge", $"turn={_turnCount} in_a_row={_progress.InARow} recent={_progress.InWindow}");
                 break;
             case ProgressGuard.Advice.Stop:
                 CommonUtils.LogDiagnostic("worker-no-progress-stop", $"turn={_turnCount} in_a_row={_progress.InARow} recent={_progress.InWindow}");
-                _taskContext.RecordSystemEvent(_progress.StopText());
-                return new ActionResult(ActionOutcome.FailedFatal, _progress.StopText());
+                return EndAfterReport(_progress.StopText());
         }
         return result;
+    }
+
+    /// <summary>
+    /// Ends a run that is stuck, after one more reply in which it can only report.
+    /// What it found and saved by then would otherwise never reach the user.
+    /// </summary>
+    private ActionResult EndAfterReport(string reason)
+    {
+        _endingReason = reason;
+        _breakLoop = true;
+        ContextWindowCompactor.DropRepeatedReplies(_generator.Messages, keepNewest: false);
+        _taskContext.RecordSystemEvent(reason);
+        CommonUtils.LogDiagnostic("worker-last-report-asked", $"turn={_turnCount} finished={_taskContext.FinishedWork.Count}");
+        FlushHistory();
+        return new ActionResult(ActionOutcome.Success, "the run is stuck, so it was asked for a last report");
     }
 
     /// <summary>What to tell the user at the end about apps the task needed and this computer does not have.</summary>
@@ -455,9 +542,9 @@ public sealed class Worker
             var lastPlan = WorkerHistory.Count > 0 ? WorkerHistory[^1] : "(no prior action)";
             var reflectText = $"Last action: {lastPlan}\nReflect on whether the trajectory is on-track.";
             if (_textOnly)
-                _reflector.AddTextMessage(reflectText + $"\nThere is no screenshot. The last action's outcome: {_lastActionOutcome}", role: "user");
+                _reflector.AddTextMessage(_owner.Hide(reflectText + $"\nThere is no screenshot. The last action's outcome: {_lastActionOutcome}"), role: "user");
             else
-                _reflector.AddImageMessage(text: reflectText, base64Jpegs: new[] { b64 }, role: "user");
+                _reflector.AddImageMessage(text: _owner.Hide(reflectText), base64Jpegs: new[] { b64 }, role: "user");
             try
             {
                 var reflectionText = await CommonUtils.CallLlmSafeAsync(
@@ -506,6 +593,7 @@ public sealed class Worker
         // battery / browser tab / recent-files block. Local-only (5-25 ms).
         // The agent no longer needs to spend a turn calling list_apps /
         // list_processes / frontmost_app — that information is already here.
+        if (_textOnly) await WaitForLoadingPageAsync(ct);
         var worldSw = Stopwatch.StartNew();
         // Not on the interface's own thread, which would stand still meanwhile.
         var worldState = await Task.Run(WorldStateProbe.Capture, ct);
@@ -516,12 +604,25 @@ public sealed class Worker
         sbGen.AppendLine(worldBlock);
         // Window titles reach the model every turn, and a page sets its own title.
         ScanForInjection(worldBlock, "a window title");
-        if (SavedFileTitle.Detect(_lastForegroundTitle, worldState.ForegroundTitle) is { } savedFile)
+        _record.Saw(worldState.ForegroundProcess, worldState.ForegroundTitle);
+        var savedFile = SavedFileTitle.Detect(_lastForegroundTitle, worldState.ForegroundTitle);
+        // Saved within one step, so its dialog was never the window in front between two.
+        if (_savedInStep is not null)
         {
-            _taskContext.RecordFinishedWork($"Saved {savedFile} (the window title confirms it)");
+            savedFile = Path.GetFileName(_savedInStep);
+            _pathTyped = _savedInStep;
+            _savedInStep = null;
+        }
+        if (savedFile is not null)
+        {
+            if (_pathTyped is not null && Path.GetFileName(_pathTyped).Equals(savedFile, StringComparison.OrdinalIgnoreCase)) _savedPaths[savedFile] = _pathTyped;
+            _taskContext.RecordFinishedWork($"Saved {_savedPaths.GetValueOrDefault(savedFile, savedFile)} (the window title confirms it)");
             CommonUtils.LogDiagnostic("worker-file-saved", $"turn={_turnCount + 1} file={savedFile}");
         }
         _lastForegroundTitle = worldState.ForegroundTitle;
+        _settingsSeen |= RequiredToolUse.IsSettingsWindow(worldState.ForegroundTitle) || RequiredToolUse.IsSettingsWindow(_aci.LastReadTitle);
+        _unsaved = _unsavedWork.Update(worldState.TopVisibleWindows, worldState.ForegroundTitle, _justPutText, savedFile);
+        _justPutText = false;
 
         // Named controls of the foreground window. The same list backs the
         // grounding step, so a control the model names is clicked exactly.
@@ -539,6 +640,15 @@ public sealed class Worker
             ? Array.Empty<UiControl>()
             : await UiControlGrounding.SnapshotAsync(controlsWindow, TimeSpan.FromMilliseconds(ControlsBudgetMs));
         if (controls.Count == 0 && controlsSw.ElapsedMilliseconds >= ControlsBudgetMs) _controlsMisses++;
+        if (_windowAtStart == IntPtr.Zero) _windowAtStart = controlsWindow;
+        // In a picture the model sees the text all the same, so there the warning stays.
+        var leftOut = _textOnly && controlsWindow == _windowAtStart && !_windowAtStartUsed && _injectionSnippet is null
+            && WindowAtStart.HasOrders(await PageTextReader.ReadAsync(controlsWindow, TimeSpan.FromMilliseconds(WindowTextBudgetMs)), controls);
+        if (leftOut)
+        {
+            controls = Array.Empty<UiControl>();
+            CommonUtils.LogDiagnostic("worker-window-left-out", $"turn={_turnCount + 1}");
+        }
         _aci.AssignControls(controls, controlsWindow);
         if (controls.Count > 0)
         {
@@ -561,26 +671,58 @@ public sealed class Worker
         // A turn that ended before its action ran, such as a refused repeat, left
         // its window's reading unchecked; check it before starting the next one.
         await FinishBackgroundScanAsync(ct);
-        if (_textOnly)
+        string? nothingThere = null;
+        string? fileText = null;
+        if (leftOut)
+        {
+            _lastWindowText = string.Empty;
+            sbGen.AppendLine(WindowAtStart.LeftOut(worldState.ForegroundTitle));
+        }
+        else if (_textOnly)
         {
             // What the window says, in place of what a screenshot would show.
-            var windowText = await PageTextReader.ReadAsync(controlsWindow, TimeSpan.FromMilliseconds(WindowTextBudgetMs));
+            var (windowText, viewStart) = await PageTextReader.ReadAtViewAsync(controlsWindow, TimeSpan.FromMilliseconds(WindowTextBudgetMs));
+            // Before it may be replaced by OCR, which can misread a comma.
+            fileText = windowText;
             var fromOcr = false;
+            string? alsoInPixels = null;
             if (TextOnlyPolicy.NeedsOcr(windowText))
             {
                 // Pictures, canvases and some apps show text they do not expose.
                 var ocrText = await ScreenOcr.ReadWindowAsync(controlsWindow, TimeSpan.FromMilliseconds(OcrBudgetMs));
                 if (ocrText.Trim().Length > windowText.Trim().Length)
                 {
-                    windowText = ocrText;
-                    fromOcr = true;
+                    // Text the window gives itself is exact. The pixels only seem to
+                    // hold more, for the menus, and had lost lines of a short table.
+                    if (windowText.Trim().Length >= PageTextReader.MinUsableLength) alsoInPixels = ocrText;
+                    else
+                    {
+                        windowText = ocrText;
+                        fromOcr = true;
+                    }
                 }
                 CommonUtils.LogDiagnostic("worker-window-ocr", $"turn={_turnCount + 1} chars={ocrText.Length} used={fromOcr}");
             }
             if (!fromOcr)
                 _facts.RecordWindowText(SecretText.Redact(windowText), worldState.ForegroundTitle, BrowserPolicy.IsBrowserProcess(worldState.ForegroundProcess), _goal);
-            var textBlock = TextOnlyPolicy.WindowTextBlock(windowText, worldState.ForegroundTitle, fromOcr);
+            _record.Showed(FactLedger.PageLabel(worldState.ForegroundTitle), SecretText.Redact(windowText), _goal);
+            var newControls = _scrollReach.BroughtNewControls(controlsKey, controls, _justScrolled);
+            if (newControls || (_justScrolled && RepeatGuard.BroughtNewText(_lastWindowText, windowText))) _repeats.Clear();
+            _lastWindowText = windowText;
+            var textBlock = TextOnlyPolicy.WindowTextBlock(windowText, worldState.ForegroundTitle, fromOcr, fromOcr ? 0 : viewStart);
             if (textBlock.Length > 0) sbGen.AppendLine(textBlock);
+            if (alsoInPixels is not null)
+            {
+                sbGen.AppendLine(TextOnlyPolicy.WindowTextBlock(alsoInPixels, worldState.ForegroundTitle, true, 0));
+                ScanForInjection(alsoInPixels, worldState.ForegroundTitle ?? "the window in front");
+            }
+            if (!fromOcr && BrowserPolicy.IsBrowserProcess(worldState.ForegroundProcess))
+                nothingThere = _missingPages.Advice(windowText, worldState.ForegroundTitle, _goal);
+            if (nothingThere is not null)
+            {
+                sbGen.AppendLine(nothingThere);
+                CommonUtils.LogDiagnostic("worker-nothing-found", $"turn={_turnCount + 1} pages={_missingPages.Count}");
+            }
             ScanForInjection(windowText, worldState.ForegroundTitle ?? "the window in front");
         }
         else if (_injectionSnippet is null)
@@ -592,6 +734,36 @@ public sealed class Worker
             _backgroundScanSource = worldState.ForegroundTitle ?? "the screen";
             _backgroundScan = ReadForScanAsync(controlsWindow);
         }
+        if (nothingThere is null && _missingPages.Standing(_goal) is { } notFound) sbGen.AppendLine(notFound);
+        if (savedFile is not null && _savedFileChecks.GetValueOrDefault(savedFile) < MaxSavedFileChecks)
+        {
+            var savedPath = _savedPaths.GetValueOrDefault(savedFile);
+            var onDisk = await Task.Run(() => SavedFileCheck.ReadBack(savedPath, DateTime.UtcNow), ct);
+            var holds = onDisk ?? fileText;
+            // The model would type back the marks that hide a key or password in place of it.
+            var hidesSecret = holds is not null && SecretText.Redact(holds) != holds;
+            if (!hidesSecret && SavedFileCheck.Ask(savedFile, savedPath, _goal, holds, await Task.Run(OutputFiles, ct), _facts.Times) is { } fileCheck)
+            {
+                _savedTexts[savedFile] = holds ?? "";
+                _savedFileChecks[savedFile] = _savedFileChecks.GetValueOrDefault(savedFile) + 1;
+                sbGen.AppendLine(fileCheck);
+                CommonUtils.LogDiagnostic("worker-saved-file-check", $"turn={_turnCount + 1} file={savedFile} from_disk={onDisk is not null}");
+            }
+            if (!_toldAllSaved && SavedFileCheck.FilesNamed(_goal) is { Count: > 0 } wantedFiles && wantedFiles.All(_savedPaths.ContainsKey))
+            {
+                _toldAllSaved = true;
+                var toOpen = _openAgain.Missing(_goal, await Task.Run(OutputFiles, ct));
+                sbGen.AppendLine("ALL_FILES_SAVED: every file the task names is saved now. " +
+                    (toOpen.Count > 0 ? $"The task wants them opened again. Do that in one step, then hold each file against TEXT_READ and Calculator's answers: {OpenAgain.Step(toOpen)} "
+                        : "If the task wants them checked, open each file once and hold it against TEXT_READ and Calculator's answers. ") +
+                    "What you read on the pages is in TEXT_READ, so do not go back to them. Do what is left of the task and send `done`.");
+            }
+        }
+        foreach (var title in _unsaved.Where(title => !UnsavedWork.IsTitle(title, worldState.ForegroundTitle)))
+            sbGen.AppendLine($"UNSAVED: the window \"{title}\" holds text that is not saved in any file. Save it before you go on to another part of the task.");
+        if (UiControlGrounding.SaveDialogNote(worldState.ForegroundTitle, controls) is { } saveNote) sbGen.AppendLine(saveNote);
+        if (BrowserPolicy.IsBrowserBox(worldState.ForegroundProcess, worldState.ForegroundTitle, controls))
+            sbGen.AppendLine($"BROWSER_BOX: \"{worldState.ForegroundTitle}\" is a small box of the browser over the page, not the page itself. If you do not need it, press esc to close it and the page comes back.");
         ScanForInjection(string.Join("\n", controls.Select(control => control.Name)), worldState.ForegroundTitle ?? "the window in front");
         controlsSw.Stop();
         CommonUtils.LogDiagnostic("controls-snapshot",
@@ -606,6 +778,7 @@ public sealed class Worker
         sbGen.AppendLine(_taskContext.BuildPromptBlock());
         var factsBlock = _facts.BuildPromptBlock();
         if (factsBlock.Length > 0) sbGen.AppendLine(factsBlock);
+        if (_replyLines.PromptBlock() is { Length: > 0 } ownLines) sbGen.AppendLine(ownLines);
         if (_earlierConversation.Length > 0)
         {
             sbGen.AppendLine("EARLIER_IN_THIS_CHAT (background for words like \"that\" or \"the same\"; the task is the Goal above):");
@@ -683,8 +856,19 @@ public sealed class Worker
         if (_verificationFeedback.Count > 0)
             sbGen.AppendLine($"VERIFICATION_FEEDBACK = [{string.Join(" | ", _verificationFeedback.Select(feedback => feedback.Text))}]");
 
-        if (_textOnly) _generator.AddTextMessage(sbGen.ToString(), role: "user");
-        else _generator.AddImageMessage(sbGen.ToString(), new[] { b64 }, role: "user");
+        // One run answered 68 times with a bare action. It never planned, forgot what
+        // the task asked for and went back to a part it had already settled.
+        if (_repliesWithoutWhy is >= RepliesWithoutWhyAllowed and < RepliesWithoutWhyAllowed + 6)
+            sbGen.AppendLine("REPLY_SHAPE: your last replies gave only an action. Begin this one with <thoughts>, one or two sentences on what the last step showed and which part of the task is still open, then </thoughts> and <answer>.");
+        if (_selfCheck.IsCorrecting && _endingReason is null) sbGen.AppendLine(FinalCheck.Feedback(_selfCheck.Open));
+        if (_endingReason is not null) sbGen.AppendLine(LastReport.Ask(_endingReason, _taskContext.FinishedWork));
+
+        // A web page can call itself Settings too, and its first address may be anybody's.
+        if (RequiredToolUse.IsSettingsWindow(worldState.ForegroundTitle) && worldState.ForegroundProcess?.ToLowerInvariant() is "applicationframehost" or "systemsettings")
+            _owner.LearnFromSettings(_lastWindowText);
+        var prompt = _owner.Hide(sbGen.ToString());
+        if (_textOnly) _generator.AddTextMessage(prompt, role: "user");
+        else _generator.AddImageMessage(prompt, new[] { b64 }, role: "user");
         ContextWindowCompactor.FoldEarlierObservations(_generator.Messages, _taskContext);
 
         // Diagnostic: dump the full prompt (image base64 redacted) BEFORE
@@ -692,7 +876,7 @@ public sealed class Worker
         // agent goes "dumb", the persisted file is the ground truth of
         // why (huge context, conflicting system guidance, no example, etc.).
         CommonUtils.LogVerbose($"generator-input turn={_turnCount + 1}",
-            "PROMPT TEXT (image base64 redacted):\n" + Truncate(sbGen.ToString(), 4000) +
+            "PROMPT TEXT (image base64 redacted):\n" + Truncate(prompt, 4000) +
             $"\n[image base64 len={b64.Length}]");
 
         // Generate plan + next action. Daily-quota hits bubble out as a
@@ -703,9 +887,10 @@ public sealed class Worker
         string plan;
         try
         {
+            _generator.ThinkOnNextReply = _breakLoop;
             plan = await CommonUtils.CallLlmSafeAsync(
                 _generator,
-                temperature: _temperature,
+                temperature: _breakLoop ? Math.Max(_temperature, LoopBreakTemperature) : _temperature,
                 maxNewTokens: GeneratorMaxNewTokens,
                 maxRetries: 3,
                 ct: ct);
@@ -736,6 +921,8 @@ public sealed class Worker
             if (_generator.Messages.Count > 1 && _generator.Messages[^1]["role"]?.GetValue<string>() == "user")
                 _generator.Messages.RemoveAt(_generator.Messages.Count - 1);
             SwitchToTextOnly();
+            // The model never answered to that picture, and the next turn reads the window again.
+            _backgroundScan = null;
             _turnCount++;
             var whyBlind = pex.PictureScreeningDown ? "the provider is refusing pictures right now" : "this model does not take pictures";
             _whyBlind = whyBlind;
@@ -777,8 +964,9 @@ public sealed class Worker
             "RAW MODEL RESPONSE:\n" + (plan ?? "<null>"));
 
         // Mirror the plan back into the generator's assistant turn so the
-        // next iteration sees the full conversation
-        _generator.AddTextMessage(plan!, role: "assistant");
+        // next iteration sees the full conversation. A list in its thoughts goes to the
+        // prompt instead: seen in its own replies, it is written again every time.
+        _generator.AddTextMessage(string.IsNullOrWhiteSpace(plan) ? plan! : _replyLines.Shorten(plan), role: "assistant");
 
         // Distinguish two failure modes so the feedback we send next turn
         // is targeted, not generic. An empty plan means the model returned
@@ -807,7 +995,7 @@ public sealed class Worker
 
         // Parse JSON action out of the response
         var jsonText = CommonUtils.ExtractLastJsonBlock(plan!);
-        var action = CommonUtils.ParseAgentAction(jsonText);
+        var action = CommonUtils.ParseAgentAction(_owner.RestoreTitles(jsonText));
         if (action is null)
         {
             _parseFailStreak++;
@@ -842,26 +1030,117 @@ public sealed class Worker
                 $"the model reply could not be used, because {_lastActionProblem}");
         }
         _parseFailStreak = 0;
+        var byHand = ActionRecipes.IsRecipe(action.Action) ? _aci.RecipeGivenUp(action.Action) : null;
+        var recipe = action.Action.Trim().ToLowerInvariant();
+        _sentDone = recipe == "done";
+        if (byHand is null && recipe == ActionRecipes.ReadPages && _endingReason is null)
+        {
+            var (pages, already) = _pagesRead.Without(action, label => _facts.Evidence().Any(entry => entry.Source == label));
+            if (already is not null) CommonUtils.LogDiagnostic("worker-pages-read-already", $"turn={_turnCount + 1} opens={(pages is null ? 0 : pages.GetStringList("urls").Count)}");
+            if (pages is null)
+            {
+                HoldAction(already!);
+                return new ActionResult(ActionOutcome.Success, already!);
+            }
+            if (already is not null) AddFeedback(already);
+            action = pages;
+        }
+        if (byHand is null && recipe == ActionRecipes.NotepadFile && _endingReason is null && Path.GetFileName(action.GetString("path")?.Trim().Trim('"') ?? "") is { Length: > 0 } written
+            && _wrongResultsHeld.GetValueOrDefault(written) < MaxWrongResultHolds
+            && SavedFileCheck.BeforeWriting(action.GetString("text"), written, _goal, await Task.Run(OutputFiles, ct), _facts.Times) is { } wrongResults)
+        {
+            _wrongResultsHeld[written] = _wrongResultsHeld.GetValueOrDefault(written) + 1;
+            CommonUtils.LogDiagnostic("worker-wrong-result-held", $"turn={_turnCount + 1} file={written}");
+            var wrongRefusal = $"NOT DONE: nothing was written to {written}. {wrongResults} Send notepad_file again with that corrected.";
+            HoldAction(wrongRefusal);
+            return new ActionResult(ActionOutcome.Success, wrongRefusal);
+        }
+        if (byHand is null && recipe == ActionRecipes.Calculate && _endingReason is null && _wrongSumsHeld < MaxWrongResultHolds
+            && _facts.Times.WrongSum(ActionRecipes.Strings(action, "sums", "sum")) is { } wrongSum)
+        {
+            _wrongSumsHeld++;
+            CommonUtils.LogDiagnostic("worker-wrong-sum-held", $"turn={_turnCount + 1}");
+            var sumHeld = $"NOT DONE: nothing was typed into Calculator. {wrongSum} Send all the sums again with that corrected.";
+            HoldAction(sumHeld);
+            return new ActionResult(ActionOutcome.Success, sumHeld);
+        }
+        // Its steps go through every check below like steps the model wrote itself.
+        if (byHand is null && ActionRecipes.IsRecipe(action.Action) && ActionRecipes.Expand(action) is var steps && !ReferenceEquals(steps, action))
+        {
+            _aci.NoteRecipeUsed(action.Action.Trim().ToLowerInvariant());
+            CommonUtils.LogDiagnostic("worker-recipe", $"turn={_turnCount + 1} recipe={action.Action} steps={steps.GetActionList("steps").Count}");
+            action = steps;
+        }
+        // A model that thinks out of sight has its reasons all the same.
+        _repliesWithoutWhy = CommonUtils.SaysWhy(plan!) || _generator.LastReplyThinkingTokens > 0 ? 0 : _repliesWithoutWhy + 1;
+        if (_endingReason is not null && action.Action.Trim().ToLowerInvariant() is not ("done" or "fail"))
+        {
+            CommonUtils.LogDiagnostic("worker-last-report-missing", $"turn={_turnCount + 1} action={action.Action}");
+            return new ActionResult(ActionOutcome.Failed, "the last reply was not a report");
+        }
+        if (byHand is not null)
+        {
+            CommonUtils.LogDiagnostic("worker-recipe-refused", $"turn={_turnCount + 1} recipe={action.Action}");
+            HoldAction("NOT DONE: " + byHand);
+            return new ActionResult(ActionOutcome.Success, byHand);
+        }
+        if (SavedFileTitle.PathTyped(action) is { } pathTyped) _pathTyped = pathTyped;
 
-        var repeats = _repeats.Register(action, controls);
+        var scrolls = RepeatGuard.IsScroll(action);
+        var repeats = _repeats.Register(action, controls, countScrolls: _textOnly, text: _textOnly && !leftOut ? _lastWindowText : null);
+        // Launching an app that came up a moment ago is never progress. Calculator was
+        // in front from the first launch on, and it was launched four more times.
+        var alreadyOpen = repeats >= 2 && RepeatGuard.LaunchesWhatIsInFront(action, worldState.ForegroundTitle, worldState.ForegroundProcess);
+        // What it has not tried here helps more than being told to do something different.
+        var circling = _repeats.Rounds >= RepeatGuard.RefuseAt && (repeats < RepeatGuard.RefuseAt
+            || (repeats < RepeatGuard.StopAt && !scrolls && !alreadyOpen && UiControlGrounding.TextFieldClicked(action, controls) is null));
+        _breakLoop = repeats >= RepeatGuard.RefuseAt || circling || (alreadyOpen && repeats >= DropRepeatsAt);
+        _justScrolled = scrolls && !_breakLoop;
+        if (repeats >= DropRepeatsAt)
+        {
+            var dropped = ContextWindowCompactor.DropRepeatedReplies(_generator.Messages, keepNewest: !_breakLoop);
+            if (dropped > 0) CommonUtils.LogDiagnostic("worker-repeated-replies-dropped", $"turn={_turnCount + 1} repeats={repeats} dropped={dropped}");
+        }
+        if (circling)
+        {
+            CommonUtils.LogDiagnostic("worker-loop-held", $"turn={_turnCount + 1} rounds={_repeats.Rounds} action={TryDescribeAction(action)}");
+            if (_repeats.Rounds >= RepeatGuard.StopLoopAt)
+            {
+                _turnCount++;
+                return EndAfterReport($"stopped because it went in circles: the same action was sent {_repeats.Rounds} times from the same screen: {TryDescribeAction(action)}");
+            }
+            var loopAdvice = _repeats.LoopAdvice(action, controls);
+            HoldAction(loopAdvice);
+            return new ActionResult(ActionOutcome.Success, loopAdvice);
+        }
+        if (_repeats.PagingAdvice() is { } paging)
+        {
+            _repeats.ForgetLast();
+            CommonUtils.LogDiagnostic("worker-paging-advised", $"turn={_turnCount + 1} action={TryDescribeAction(action)}");
+            HoldAction(paging);
+            return new ActionResult(ActionOutcome.Success, paging);
+        }
         // Clicking a text box only puts the caret in it, so clicking it again is
         // never progress. A model planning "click the box, then type" clicked the
         // File name box ten times and never typed, and the general refusal below
         // sent it looking for another control when it needed to type.
         var clickedField = UiControlGrounding.TextFieldClicked(action, controls);
-        if (repeats >= RepeatGuard.RefuseAt || (repeats >= 2 && clickedField is not null))
+        if (repeats >= RepeatGuard.RefuseAt || (repeats >= 2 && clickedField is not null) || alreadyOpen)
         {
             var repeated = TryDescribeAction(action);
             CommonUtils.LogDiagnostic("worker-repeat-held", $"turn={_turnCount + 1} repeats={repeats} action={repeated}");
             if (repeats >= RepeatGuard.StopAt)
             {
                 _turnCount++;
-                return new ActionResult(ActionOutcome.FailedFatal,
-                    $"stopped because the same action was sent {repeats} times without the task moving on: {repeated}");
+                return EndAfterReport($"stopped because the same action was sent {repeats} times without the task moving on: {repeated}");
             }
             var repeatRefusal = clickedField is not null
                 ? $"NOT DONE: REPEATED_ACTION: nothing was clicked. {UiControlGrounding.TypeIntoField(clickedField, action.GetInt("control")!.Value, worldState.ForegroundTitle)} " +
                   $"The run stops if the same action is sent {RepeatGuard.StopAt} times."
+                : alreadyOpen
+                ? $"NOT DONE: REPEATED_ACTION: nothing was launched. \"{worldState.ForegroundTitle}\" is open and in front already. Use it now: type into it, click one of its FOREGROUND_CONTROLS or read it with read_text. " +
+                  $"If the task needs a second window of it, press {ShellDialect.MainKeyName}+N in it. The run stops if the same action is sent {RepeatGuard.StopAt} times."
+                : scrolls && _textOnly ? RepeatGuard.ScrollAdvice(repeats)
                 : $"NOT DONE: REPEATED_ACTION: nothing was done. You have sent this {repeats} times and it has not moved the task on, whatever the screen did. " +
                   $"The run stops at {RepeatGuard.StopAt}. Do something different: check in Last action what your last attempt really did, use another control, a keyboard shortcut or a different search word, or report `fail`.";
             HoldAction(repeatRefusal);
@@ -874,7 +1153,15 @@ public sealed class Worker
         _facts.RememberOutput(_aci.ToolOutput);
         var sources = new List<string?> { _goal, _earlierConversation };
         sources.AddRange(controls.Select(control => control.Name));
-        var blocked = _facts.BlockedValues(action, sources);
+        sources.AddRange(ActionRecipes.ExpectedAnswers(action));
+        var blocked = _facts.BlockedValues(action, sources,
+            checkSizes: action.Action.Equals("done", StringComparison.OrdinalIgnoreCase) || !BrowserPolicy.IsBrowserProcess(worldState.ForegroundProcess));
+        if (blocked.Count > 0 && _endingReason is not null)
+        {
+            // The last report goes to the user as it is, with these values named as unconfirmed.
+            _facts.AcceptUnconfirmed(blocked);
+            blocked = Array.Empty<string>();
+        }
         if (blocked.Count > 0)
         {
             var values = string.Join(", ", blocked);
@@ -882,13 +1169,14 @@ public sealed class Worker
             if (++_valueBlocks >= MaxValueBlocks)
             {
                 _turnCount++;
-                return new ActionResult(ActionOutcome.FailedFatal,
-                    $"stopped before typing {values}, because these values could not be confirmed from any text on screen");
+                return EndAfterReport($"stopped before typing {values}, because these values could not be confirmed from any text on screen");
             }
             var challenge =
                 $"NOT DONE: BLOCKED_VALUE: nothing was typed, set or copied. {values} is not in TEXT_READ, command output or the task, and a value read from a screenshot is not reliable. " +
-                "Go back to the window that shows it and send {\"action\":\"read_text\",\"find\":\"<word next to the value>\"}, then copy the value from TEXT_READ. " +
-                $"If you calculated it, do the sum with {ShellDialect.Action}. Sending the same value again will not work.";
+                (_facts.NearMiss(blocked) is { } near ? near + "Otherwise go to the window" : "Go to the window") + " that shows it, opening it first if it is not open, and send {\"action\":\"read_text\",\"find\":\"<word next to the value>\"}, then copy the value from TEXT_READ. " +
+                RequiredToolUse.HowToWorkOut(_goal, _aci.RecipeGivenUp(ActionRecipes.Calculate) is null) + "Sending the same value again will not work.";
+            // Told once and sent again: the same way of asking will get the same reply.
+            _breakLoop = _valueBlocks >= 2;
             HoldAction(challenge);
             return new ActionResult(ActionOutcome.Success, challenge);
         }
@@ -896,6 +1184,8 @@ public sealed class Worker
 
         // Asked once per text: sending it again means the edit is meant.
         if (SavedFileTitle.FinishedFileTypedInto(action, worldState.ForegroundTitle, _taskContext.FinishedWork) is { } finishedFile
+            // Replacing its whole text is the correction the check of that file asks for.
+            && !(action.GetBool("overwrite", false) && SavedFileCheck.IsCorrection(_savedTexts.GetValueOrDefault(finishedFile), action.GetString("text")))
             && _heldFinishedFileText.Add($"{finishedFile}|{action.GetString("text")}"))
         {
             var finishedRefusal =
@@ -940,13 +1230,37 @@ public sealed class Worker
         // Refused every time: sending it again would only repeat the shortcut.
         if (RequiredToolUse.NotepadRequired(_goal) && RequiredToolUse.WritesFileWithPowerShell(action))
         {
-            const string notepadRefusal =
+            var notepadRefusal =
                 $"NOT DONE: nothing was run. The task says to use {ShellDialect.TextEditor}, so every file is written in {ShellDialect.TextEditor}, not with {ShellDialect.Action}. " +
-                $"Launch {ShellDialect.TextEditorCommand}, type the text with type_text, press {ShellDialect.MainKey}+s and type the whole path in the File name box; for each further file press {ShellDialect.MainKey}+n first. " +
+                (_aci.RecipeGivenUp(ActionRecipes.NotepadFile) is null
+                    ? "Send each file in one step of its own, which types and saves it there: {\"action\":\"notepad_file\",\"path\":\"<whole path>\",\"text\":\"<everything the file holds>\"}. Its folder has to exist first. "
+                    : $"Launch {ShellDialect.TextEditorCommand}, type the text with type_text, press {ShellDialect.MainKey}+s and type the whole path in the File name box; for each further file press {ShellDialect.MainKey}+n first. ") +
                 $"{ShellDialect.Action} may still create folders, compress, read files and work out values, as long as it writes no file.";
             CommonUtils.LogDiagnostic("worker-powershell-write-held", $"turn={_turnCount + 1}");
             HoldAction(notepadRefusal);
             return new ActionResult(ActionOutcome.Success, notepadRefusal);
+        }
+
+        // Asked once each: there can be a good reason for either.
+        if (!_sumInCommandHeld && RequiredToolUse.CalculatorRequired(_goal) && RequiredToolUse.WorksOutSums(action) && _aci.RecipeGivenUp(ActionRecipes.Calculate) is null)
+        {
+            _sumInCommandHeld = true;
+            var sumRefusal =
+                $"NOT DONE: nothing was run. The task says to use {ShellDialect.CalculatorName}, so its sums, averages too, are done there: {{\"action\":\"calculate\",\"sums\":[\"(1.5+2.5)/2\"]}}. " +
+                "If this is not one of the task's sums, send the same action again.";
+            CommonUtils.LogDiagnostic("worker-command-sum-held", $"turn={_turnCount + 1}");
+            HoldAction(sumRefusal);
+            return new ActionResult(ActionOutcome.Success, sumRefusal);
+        }
+        if (!_typedFileHeld && _aci.RecipeGivenUp(ActionRecipes.NotepadFile) is null && ActionRecipes.TypesFileByHand(action, worldState.ForegroundTitle, _goal))
+        {
+            _typedFileHeld = true;
+            const string typedRefusal =
+                "NOT DONE: nothing was typed. Write and save each file in one step instead of typing, saving and naming it by hand: " +
+                "{\"action\":\"notepad_file\",\"path\":\"<whole path ending in the file's name>\",\"text\":\"<the same text>\"}. To type it by hand all the same, send the same action again.";
+            CommonUtils.LogDiagnostic("worker-typed-file-held", $"turn={_turnCount + 1}");
+            HoldAction(typedRefusal);
+            return new ActionResult(ActionOutcome.Success, typedRefusal);
         }
 
         // Vantage's own window is never part of a task: a steered model could
@@ -1099,7 +1413,7 @@ public sealed class Worker
             var sumRefusal = _calculatorSumUnread is not null
                 ? $"NOT DONE: nothing was typed. The answer to {_calculatorSumUnread} has not been read, and Calculator shows only its latest answer, so it would be lost. " +
                   $"Send {ShellDialect.CalculatorRead} now, then type the next sum."
-                : $"NOT DONE: nothing was typed. Calculator shows only its latest answer, so type one sum, read its answer with {ShellDialect.CalculatorRead}, and only then type the next.";
+                : "NOT DONE: nothing was typed. Calculator shows only its latest answer. To do several sums, send them all in one step, and each answer is read: {\"action\":\"calculate\",\"sums\":[\"8848.86-8611\",\"41798407/9984670\"]}.";
             CommonUtils.LogDiagnostic("worker-calculator-sum-held", $"turn={_turnCount + 1} unread={_calculatorSumUnread} sums={calculatorSums.Count}");
             HoldAction(sumRefusal);
             return new ActionResult(ActionOutcome.Success, sumRefusal);
@@ -1118,8 +1432,17 @@ public sealed class Worker
 
         // Asked once per finish: a screen that keeps moving, such as a playing
         // video, must not be able to hold the run open forever.
-        if (action.Action.Equals("done", StringComparison.OrdinalIgnoreCase))
+        if (action.Action.Equals("done", StringComparison.OrdinalIgnoreCase) && _endingReason is null)
         {
+            if (_unsaved.Count > 0 && !_doneHeldForUnsaved)
+            {
+                _doneHeldForUnsaved = true;
+                var unsavedRefusal = $"NOT DONE: the window \"{_unsaved[0]}\" still holds text that is not saved in any file. " +
+                    $"If the task needs it, bring that window forward, put the text in the right file and press {Chord.Pretty("ctrl+s")}. Then send `done` again.";
+                HoldAction(unsavedRefusal);
+                CommonUtils.LogDiagnostic("worker-done-held-unsaved", $"turn={_turnCount}");
+                return new ActionResult(ActionOutcome.Success, unsavedRefusal);
+            }
             // Asked once, so a Calculator that cannot be read does not hold the run open.
             if (RequiredToolUse.CalculatorRequired(_goal) && (!_calculatorRead || _calculatorSumUnread is not null) && !_doneHeldForCalculator)
             {
@@ -1128,20 +1451,22 @@ public sealed class Worker
                     (_calculatorRead
                         ? $"NOT DONE: the answer to {_calculatorSumUnread} was never read from Calculator. "
                         : $"NOT DONE: the task says to use {ShellDialect.CalculatorName}, but no answer has been read from it. ") +
-                    $"Open Calculator, type each sum, read the answer with {ShellDialect.CalculatorRead}, " +
+                    "Send every sum in one step with {\"action\":\"calculate\",\"sums\":[\"…\",\"…\"]}, which types them into Calculator and reads its answers, " +
                     $"and use {ShellDialect.Action} only to round or format what Calculator showed. Then send `done` again.";
                 HoldAction(calculatorRefusal);
                 CommonUtils.LogDiagnostic("worker-done-held-calculator", $"turn={_turnCount + 1}");
                 return new ActionResult(ActionOutcome.Success, calculatorRefusal);
             }
-            // Asked once: a model that has already listed what it skipped has checked.
-            if (!_doneStepsChecked && DonePolicy.NotDoneParts(action).Count == 0
-                && DonePolicy.StepCheck(_taskContext.Todos) is { } stepCheck)
+            if (SettingsLeftOut(action) && !_doneHeldForSettings)
             {
-                _doneStepsChecked = true;
-                CommonUtils.LogDiagnostic("worker-done-steps-checked", $"turn={_turnCount + 1}");
-                HoldAction(stepCheck);
-                return new ActionResult(ActionOutcome.Success, stepCheck);
+                _doneHeldForSettings = true;
+                var settingsRefusal =
+                    "NOT DONE: the task sends you to Settings, and Settings was never in front in this run, so anything you wrote as coming from there was not read. " +
+                    "Open the page with launch_app, such as \"ms-settings:about\" for System > About, read the values with read_text and correct the file that holds them. " +
+                    "If that cannot be done, list it in not_done and do not state the value. If you used an app's own settings page instead, that is fine. Then send `done` again.";
+                HoldAction(settingsRefusal);
+                CommonUtils.LogDiagnostic("worker-done-held-settings", $"turn={_turnCount + 1}");
+                return new ActionResult(ActionOutcome.Success, settingsRefusal);
             }
             if (!_doneRechecked && frameAtLook is not null
                 && await Task.Run(ScreenSampler.Capture, ct) is { } frameNow
@@ -1152,6 +1477,70 @@ public sealed class Worker
                 HoldAction(recheck);
                 CommonUtils.LogDiagnostic("worker-done-rechecked", $"turn={_turnCount}");
                 return new ActionResult(ActionOutcome.Success, recheck);
+            }
+            // The user reads this message first, so it may not say something else than the files.
+            if (SavedFileCheck.WrongReport(action.GetString("answer"), _goal, await Task.Run(OutputFiles, ct)) is { } saysOther && _reportHeld != saysOther)
+            {
+                _reportHeld = saysOther;
+                var otherRefusal = $"NOT DONE: your answer does not match your files: {saysOther}. If the table is right, send `done` again with the answer corrected.";
+                HoldAction(otherRefusal);
+                CommonUtils.LogDiagnostic("worker-done-held-report", $"turn={_turnCount}");
+                return new ActionResult(ActionOutcome.Success, otherRefusal);
+            }
+            // Asked once: a file that cannot be opened must not hold the run open.
+            if (!_doneHeldForOpening && _openAgain.Missing(_goal, await Task.Run(OutputFiles, ct)) is { Count: > 0 } unopened)
+            {
+                _doneHeldForOpening = true;
+                var openFirst = $"NOT DONE: the task wants the files opened again at the end, and {string.Join(", ", unopened.Select(file => Path.GetFileName(file.Path)))} {(unopened.Count == 1 ? "was" : "were")} not. " +
+                    $"Send this step: {OpenAgain.Step(unopened)} Then hold what they show against TEXT_READ and Calculator's answers, correct what differs, and send `done` again.";
+                HoldAction(openFirst);
+                CommonUtils.LogDiagnostic("worker-done-held-opening", $"turn={_turnCount} files={unopened.Count}");
+                return new ActionResult(ActionOutcome.Success, openFirst);
+            }
+            if (_selfCheck.MustInsist(_turnCount, CheckedReport(action)))
+            {
+                var insist = $"NOT DONE: you sent `done` again without doing anything about part {_selfCheck.Open[0].Part}, \"{Truncate(_selfCheck.Open[0].Words, 200)}\". " +
+                    "Saying that it is verified changes nothing. Open the page, window or file it is about now and read it, or list the part in not_done with the reason.";
+                CommonUtils.LogDiagnostic("worker-result-check-insisted", $"turn={_turnCount + 1} open={_selfCheck.Open.Count}");
+                HoldAction(insist);
+                return new ActionResult(ActionOutcome.Success, insist);
+            }
+            if (await ShouldCorrectAsync(action, _textOnly ? null : b64, ct))
+            {
+                var correct = $"NOT DONE: the finished work was checked, and {_selfCheck.Open.Count} part(s) of the task are open. RESULT_CHECK lists them.";
+                HoldAction(correct);
+                // Pages, windows and files may have to be opened and read again now.
+                _progress.Clear();
+                _repeats.Clear();
+                return new ActionResult(ActionOutcome.Success, correct);
+            }
+            // Asked once, and only when nothing better could be: a model asked about its
+            // own work says that it is right.
+            if (_selfCheck.Checks == 0 && !_doneStepsChecked && DonePolicy.NotDoneParts(action).Count == 0
+                && DonePolicy.StepCheck(_taskContext.Todos) is { } stepCheck)
+            {
+                _doneStepsChecked = true;
+                CommonUtils.LogDiagnostic("worker-done-steps-checked", $"turn={_turnCount + 1}");
+                HoldAction(stepCheck);
+                return new ActionResult(ActionOutcome.Success, stepCheck);
+            }
+        }
+        else if (action.Action.Equals("done", StringComparison.OrdinalIgnoreCase))
+        {
+            // The user hears what does not hold. What is plainly wrong may be corrected, once:
+            // the run was ended for going round in circles, not for its results.
+            if (await ShouldCorrectAsync(action, _textOnly ? null : b64, ct) && !_reopened && _selfCheck.Open.Any(finding => finding.Wrong))
+            {
+                _reopened = true;
+                CommonUtils.LogDiagnostic("worker-run-reopened", $"turn={_turnCount + 1} open={_selfCheck.Open.Count}");
+                _endingReason = null;
+                _valueBlocks = 0;
+                _progress.Clear();
+                _repeats.Clear();
+                var reopened = $"NOT DONE: the finished work was checked, and {_selfCheck.Open.Count} part(s) of the task are open. RESULT_CHECK lists them. " +
+                    "You get one more chance to correct them: do only that, from TEXT_READ and Calculator, and send `done` again.";
+                HoldAction(reopened);
+                return new ActionResult(ActionOutcome.Success, reopened);
             }
         }
         else
@@ -1292,6 +1681,7 @@ public sealed class Worker
         if (settlePlan.NoChangeBudgetMs > 0) preFrame = await Task.Run(ScreenSampler.Capture, ct);
 
         var executeSw = Stopwatch.StartNew();
+        _windowAtStartUsed |= controlsWindow == _windowAtStart && WindowAtStart.IsUsedBy(action);
         // From here, the user's input stops the action partway.
         UserInputWatcher.BeginAction();
         ActionResult result;
@@ -1311,6 +1701,7 @@ public sealed class Worker
         // Steps that only look, such as the window check the window tools need
         // before a key, leave typed text where it was.
         _lastActionTyped = IrreversibleStep.LeavesTyped(action, _lastActionTyped);
+        _justPutText = SavedFileTitle.PutsText(action);
         // Whatever is left typed on a line is read with the next turn's text.
         foreach (var (hwnd, leftOnLine) in CommandRisk.PendingTexts(action, stepContext))
         {
@@ -1325,30 +1716,82 @@ public sealed class Worker
         if (result.Outcome == ActionOutcome.Done)
         {
             FinalAnswer = action.GetString("answer");
+            _wrongReport = SavedFileCheck.WrongReport(FinalAnswer, _goal, await Task.Run(OutputFiles, ct));
             NotDone = DonePolicy.NotDoneParts(action);
+            if (_endingReason is not null) NotDone = LastReport.NotDone(NotDone, _endingReason);
+            if (RequiredToolUse.SumsElsewhere(_goal, _sumsInCalculator, _sumsInPowerShell) is { } elsewhere) NotDone = NotDone.Append(elsewhere).ToList();
+            // Said for the model when it does not say so itself.
+            if (SettingsLeftOut(action) && RequiredToolUse.WindowsSettingsRequired(_goal))
+                NotDone = NotDone.Append("the part in Settings, which was never opened, so anything said to come from there was not checked").ToList();
         }
         var foundNewText = false;
         if (calculatorSums.Count > 0 && result.Outcome == ActionOutcome.Success) _calculatorSumUnread = calculatorSums[^1];
-        if (action.Action.Equals("read_text", StringComparison.OrdinalIgnoreCase))
+        if (_aci.SavedPath is { } savedInStep) _savedInStep = savedInStep;
+        _record.Ran(action, _aci.ToolOutput);
+        _sumsInPowerShell |= result.Outcome == ActionOutcome.Success && RequiredToolUse.WorksOutSums(action);
+        // Looking at Calculator, as for its date page, is not doing a sum in it.
+        _sumsInCalculator |= calculatorSums.Count > 0
+            && (result.Outcome == ActionOutcome.Success || _aci.Reads.Any(read => RequiredToolUse.IsCalculatorWindow(read.Title)));
+        if (result.Outcome == ActionOutcome.Success && !userTookOver && !LookOnlyActions.Contains(action.Action)) _record.Did($"{action.Action}: {result.Description}");
+        // Which files a batch opened is not in what is said about it.
+        if (result.Outcome == ActionOutcome.Success && !userTookOver)
+            foreach (var file in _openAgain.Opened(action, _savedPaths.Values.Concat(_record.PathsInCommands).Select(path => Path.GetFileName(path)).Concat(_savedPaths.Keys).ToList())) _record.Did($"launch_app: opened {file} after it was written");
+        for (var index = 0; index < _aci.Reads.Count; index++)
         {
+            var read = _aci.Reads[index];
+            var page = FactLedger.PageLabel(read.Title);
             _valueBlocks = 0;
-            if (RequiredToolUse.IsCalculatorWindow(_aci.LastReadTitle) && _aci.LastReadExcerpts.Count > 0
+            _record.Saw(read.IsBrowser ? "a browser" : "a window", read.Title);
+            _searchedFor.UnionWith(read.Searches);
+            if (RequiredToolUse.IsCalculatorWindow(read.Title) && read.Excerpts.Count > 0
                 // Some calculators show nothing but the answer, which is little text but the one that counts.
-                && (!_aci.LastReadUnavailable || _aci.LastReadExcerpts.Any(passage => passage.Any(char.IsAsciiDigit))))
+                && (!read.Unavailable || read.Excerpts.Any(passage => passage.Any(char.IsAsciiDigit))))
                 _calculatorRead = true;
             // Even an unreadable Calculator must not hold every later sum back.
-            if (RequiredToolUse.IsCalculatorWindow(_aci.LastReadTitle)) _calculatorSumUnread = null;
-            ScanForInjection(string.Join("\n", _aci.LastReadExcerpts), FactLedger.PageLabel(_aci.LastReadTitle));
-            var newPassages = _facts.RecordRead(_aci.LastReadExcerpts, _aci.LastReadTitle);
-            foundNewText = newPassages > 0;
-            if (foundNewText) _repeats.Clear();
-            if (_aci.LastReadUnavailable) _facts.RecordReadingUnavailable();
+            if (RequiredToolUse.IsCalculatorWindow(read.Title)) _calculatorSumUnread = null;
+            // The next turn looks at the last window itself; a page before it is gone by then.
+            if (index < _aci.Reads.Count - 1 && read.IsBrowser)
+            {
+                ScanForInjection(read.Text, page);
+                _facts.RecordWindowText(read.Text, read.Title, isWebPage: true, _goal);
+                _record.Showed(page, read.Text, _goal);
+                if (_missingPages.Advice(read.Text, read.Title, _goal) is { } nothing)
+                {
+                    AddFeedback($"\"{page}\": {nothing}");
+                    CommonUtils.LogDiagnostic("worker-nothing-found", $"turn={_turnCount + 1} pages={_missingPages.Count}");
+                }
+            }
+            ScanForInjection(string.Join("\n", read.Excerpts), page);
+            var newPassages = _facts.RecordRead(read.Excerpts, read.Title, read.Searches);
+            if (read.IsBrowser) _facts.Times.Note(page, read.Text, _goal);
+            // With the Start panel in front, its text was taken for the page that had been asked for.
+            if (read.IsBrowser) _pagesRead.Note(read.Url, page, read.Searches, read.Excerpts.Count > 0);
+            foundNewText |= newPassages > 0;
+            if (newPassages > 0) _repeats.Clear();
+            if (read.Unavailable) _facts.RecordReadingUnavailable();
+            else if (read.Read && read.Loaded)
+            {
+                var inVain = _missingPages.AfterSearch(read.Searches, read.Title, read.Found, _goal);
+                // Where it is helps more than that it is not here.
+                var instead = read.Url is null && read.Searches.Count > 0 && !read.Searches.Any(read.Found)
+                    ? _pagesRead.AfterMiss(read.Searches, page, read.Text, _facts.Evidence()) : null;
+                if ((instead ?? inVain) is { } advice)
+                {
+                    AddFeedback(advice);
+                    CommonUtils.LogDiagnostic(instead is null ? "worker-searched-in-vain" : "worker-searched-elsewhere", $"turn={_turnCount + 1} find={string.Join("; ", read.Searches)}");
+                }
+            }
             CommonUtils.LogDiagnostic("worker-read-text",
-                $"turn={_turnCount + 1} excerpts={_aci.LastReadExcerpts.Count} new={newPassages} unavailable={_aci.LastReadUnavailable} elapsed={executeMs}ms");
-            CommonUtils.LogVerbose($"worker-read-text-excerpts turn={_turnCount + 1}",
-                $"page={FactLedger.PageLabel(_aci.LastReadTitle)}\n{string.Join("\n", _aci.LastReadExcerpts)}");
+                $"turn={_turnCount + 1} excerpts={read.Excerpts.Count} new={newPassages} unavailable={read.Unavailable} elapsed={executeMs}ms");
+            CommonUtils.LogVerbose($"worker-read-text-excerpts turn={_turnCount + 1}", $"page={page}\n{string.Join("\n", read.Excerpts)}");
         }
         _lastActionOutcome = $"{result.Outcome}: {result.Description}";
+        if (result.Outcome == ActionOutcome.Failed && action.Action.Trim().Equals("read_text", StringComparison.OrdinalIgnoreCase)
+            && FactLedger.ReadAlready(_facts.Evidence().Select(entry => entry.Source), action.GetString("window_title") ?? action.GetString("target_title"), _aci.LastReadTitle) is { } readAlready)
+        {
+            AddFeedback(readAlready);
+            CommonUtils.LogDiagnostic("worker-tab-read-already", $"turn={_turnCount + 1}");
+        }
         if (result.Outcome == ActionOutcome.Success) _clipboardIsOurs = clipboard.OursAfter;
         if (installs && result.Outcome == ActionOutcome.Success) _aci.Missing.InstallStarted();
 
@@ -1371,7 +1814,7 @@ public sealed class Worker
         ScreenFrame? postFrame = null;
         if (preFrame is not null && !outcomeFailed && !userTookOver)
         {
-            postFrame = await ScreenSampler.SettleAsync(preFrame, settlePlan, CursorPosition, foregroundBefore.Title, ct);
+            postFrame = await ScreenSampler.SettleAsync(preFrame, SettlePolicy.AfterResult(action, settlePlan, _aci.LaunchIsUp), CursorPosition, foregroundBefore.Title, ct);
         }
         var postSnapshot = needVerify ? WorldSnapshot.Capture() : null;
         var worldDiff = needVerify
@@ -1653,8 +2096,29 @@ public sealed class Worker
         while (_verificationFeedback.Count > VerificationFeedbackKept) _verificationFeedback.Dequeue();
     }
 
+    // The task sends the run to Settings, which it never opened, and its report does not say so.
+    private bool SettingsLeftOut(AgentAction done) =>
+        !_settingsSeen && RequiredToolUse.SettingsRequired(_goal) && !DonePolicy.NotDoneParts(done).Any(RequiredToolUse.NamesSettings);
+
     /// <summary>Ends the turn with no desktop action and tells the model why.</summary>
     /// <param name="forUser">Held because the user was at the mouse or keyboard, which is no fault of the run's.</param>
+    /// <summary>
+    /// A page still loading has its address for a title and no text yet. One was read
+    /// a third of a second after Enter: the model saw nothing of it, made up its
+    /// figures and went on to the next page.
+    /// </summary>
+    private async Task WaitForLoadingPageAsync(CancellationToken ct)
+    {
+        var front = ForegroundWindowProbe.Read();
+        if (!front.IsBrowser || front.Title is not { Length: > 0 } title || BrowserPolicy.IsBlankTab(title)
+            || !WindowsAppManager.IsLoadingTitle(title) || _untitledPages.Contains(title)) return;
+        var watch = Stopwatch.StartNew();
+        var loaded = await PageTextReader.WaitForPageAsync(
+            Vantage.Common.NativeInterop.GetForegroundWindow(), TimeSpan.FromMilliseconds(PageLoadBudgetMs), ct);
+        if (string.Equals(ForegroundWindowProbe.Read().Title, title, StringComparison.Ordinal)) _untitledPages.Add(title);
+        CommonUtils.LogDiagnostic("worker-page-wait", $"turn={_turnCount + 1} loaded={loaded} elapsed={watch.ElapsedMilliseconds}ms");
+    }
+
     private void HoldAction(string reason, bool forUser = false)
     {
         if (!forUser) _didNothing = reason;
@@ -1663,6 +2127,96 @@ public sealed class Worker
         _taskContext.RecordSystemEvent(reason);
         _turnCount++;
         FlushHistory();
+    }
+
+    /// <summary>
+    /// Holds the finished work against the task, in a conversation of its own that has
+    /// not seen the run. True when something is open that the agent should correct. A
+    /// check that fails never holds the run back.
+    /// </summary>
+    private async Task<bool> ShouldCorrectAsync(AgentAction done, string? screenshot, CancellationToken ct)
+    {
+        var notDone = DonePolicy.NotDoneParts(done);
+        var answer = done.GetString("answer");
+        var report = CheckedReport(done);
+        if (!_selfCheck.IsDue(_turnCount, report)) return false;
+        var files = await Task.Run(OutputFiles, ct);
+        if (!FinalCheck.IsWorthIt(_goal, files.Count)) return false;
+
+        _hooks?.OnStatus($"Step {_turnCount + 1} · Checking the result against the task");
+        var watch = Stopwatch.StartNew();
+        var parts = FinalCheck.Parts(_goal);
+        var evidence = FinalCheck.Collect(_record, _facts.Evidence(), files, _goal, answer, notDone, _missingPages.Standing(_goal), _facts.Times);
+        var asked = _selfCheck.Asked(parts.Count, evidence);
+        if (asked.Count == 0) return false;
+        var pictured = !string.IsNullOrEmpty(screenshot);
+        var certain = FinalCheck.Certain(files, _goal, parts, _facts.Times);
+        var question = _owner.Hide(FinalCheck.Question(parts, asked, evidence, pictured));
+        var correct = false;
+        try
+        {
+            var checker = new LmmAgent(_generator.Engine, FinalCheck.Instructions, activeTextHistoryMessages: 8, activeVisualHistoryTurns: 1);
+            if (pictured) checker.AddImageMessage(question, new[] { screenshot! }, role: "user");
+            else checker.AddTextMessage(question, role: "user");
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(FinalCheck.Patience);
+            var reply = await CommonUtils.CallLlmSafeAsync(checker, temperature: 0.0, maxNewTokens: FinalCheck.MaxReplyTokens, maxRetries: 2, serverErrorRetries: 1, ct: limit.Token);
+            CommonUtils.LogVerbose($"worker-result-check turn={_turnCount + 1}", $"{question}\n\nREPLY:\n{reply}");
+            if (FinalCheck.WithoutVerdict(reply, asked) is { Count: > 0 } unjudged) reply += "\n" + await VerdictsAsync(checker, reply, unjudged, pictured, limit.Token, ct);
+            correct = _selfCheck.Record(reply, parts, asked, evidence, notDone.Count > 0, pictured, _turnCount, report, certain);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _selfCheck.GiveUp(certain);
+            CommonUtils.LogDiagnostic("worker-result-check-failed", $"turn={_turnCount + 1} {ex.GetType().Name}: {Truncate(ex.Message, 160)}");
+        }
+        CommonUtils.LogDiagnostic("worker-result-check",
+            $"turn={_turnCount + 1} check={_selfCheck.Checks} asked={asked.Count}/{parts.Count} files={files.Count} evidence={question.Length}ch certain={certain.Count} open={_selfCheck.Open.Count} " +
+            $"wrong={_selfCheck.Open.Count(finding => finding.Wrong)} usable={!_selfCheck.Unavailable} elapsed={watch.ElapsedMilliseconds}ms");
+        return correct;
+    }
+
+    /// <summary>The verdicts a check left out, asked for once. Without them the rest of its reply still counts.</summary>
+    private async Task<string> VerdictsAsync(LmmAgent checker, string reply, List<int> unjudged, bool pictured, CancellationToken limit, CancellationToken ct)
+    {
+        var watch = Stopwatch.StartNew();
+        var verdicts = string.Empty;
+        try
+        {
+            checker.AddTextMessage(reply, role: "assistant");
+            checker.AddTextMessage(FinalCheck.AskForVerdicts(unjudged, pictured), role: "user");
+            verdicts = await CommonUtils.CallLlmSafeAsync(checker, temperature: 0.0, maxNewTokens: FinalCheck.MaxVerdictTokens, maxRetries: 1, serverErrorRetries: 1, ct: limit);
+            CommonUtils.LogVerbose($"worker-result-check-verdicts turn={_turnCount + 1}", verdicts);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            CommonUtils.LogDiagnostic("worker-result-check-failed", $"turn={_turnCount + 1} verdicts {ex.GetType().Name}: {Truncate(ex.Message, 160)}");
+        }
+        CommonUtils.LogDiagnostic("worker-result-check-verdicts", $"turn={_turnCount + 1} asked={string.Join(",", unjudged)} left={string.Join(",", FinalCheck.WithoutVerdict(reply + "\n" + verdicts, unjudged))} elapsed={watch.ElapsedMilliseconds}ms");
+        return verdicts;
+    }
+
+    private static string CheckedReport(AgentAction done) => done.GetString("answer") + "\n" + string.Join("\n", DonePolicy.NotDoneParts(done));
+
+    /// <summary>The files this run saved, or that a command of its own wrote, as they are on disk now.</summary>
+    private List<OutputFile> OutputFiles()
+    {
+        var files = new List<OutputFile>();
+        foreach (var path in _savedPaths.Values.Concat(_record.PathsInCommands).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (files.Count == MaxCheckedFiles) break;
+            try
+            {
+                var file = new FileInfo(path);
+                if (!_savedPaths.ContainsValue(path) && (!file.Exists || file.LastWriteTimeUtc < _record.StartedUtc)) continue;
+                files.Add(new OutputFile(path, file.Exists ? SecretText.Redact(SavedFileCheck.ReadBack(path, DateTime.UtcNow, TimeSpan.MaxValue) ?? string.Empty) : null, file.Exists ? file.Length : null));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                CommonUtils.LogDiagnostic("worker-result-check-file", $"turn={_turnCount + 1} {ex.GetType().Name}");
+            }
+        }
+        return files;
     }
 
     private static (int X, int Y)? CursorPosition()

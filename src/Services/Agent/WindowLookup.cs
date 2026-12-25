@@ -56,6 +56,9 @@ internal static class WindowLookup
         }
     }
 
+    /// <summary>The class of the window in front, or empty when none is.</summary>
+    public static string ClassInFront() => NativeInterop.GetForegroundWindow() is var window && window != IntPtr.Zero ? ClassName(window) : string.Empty;
+
     public static string ClassName(IntPtr window)
     {
         var sb = new StringBuilder(256);

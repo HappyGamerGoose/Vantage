@@ -29,7 +29,7 @@ public sealed class VantageACI
         "click_window_xy", "scroll_window", "drag_window", "set_value",
         "type_window_text", "press_window_key", "launch_app", "focus_app",
         "resize_app", "close_app", "wait", ShellDialect.Action,
-        "vantage_set_clipboard", "done"
+        "vantage_set_clipboard", "done", "read_text", ActionRecipes.DaysBetween
     };
     private readonly LMMEngine _groundingEngine;
     private readonly WindowsAutomationService.MonitorGeometry _monitor;
@@ -89,7 +89,8 @@ public sealed class VantageACI
 
     private (int X, int Y) ControlCenterLogical(UiControl control)
     {
-        var (x, y) = ComputerUseSession.PhysicalToLogical(control.CenterX, control.CenterY);
+        var (clickX, clickY) = control.ClickPoint(_monitor.LogicalToPhysicalScale);
+        var (x, y) = ComputerUseSession.PhysicalToLogical(clickX, clickY);
         return (Math.Clamp(x, 0, _monitor.LogicalWidth - 1), Math.Clamp(y, 0, _monitor.LogicalHeight - 1));
     }
 
@@ -117,9 +118,9 @@ public sealed class VantageACI
             return new ActionResult(ActionOutcome.Failed, $"control {number} \"{control.Name}\" is disabled or scrolled out of view");
 
         var description = action.GetString("description");
-        if (UiControlGrounding.DescriptionContradicts(description, control))
+        if (UiControlGrounding.DescriptionContradicts(description, control, _controls))
         {
-            var fitting = UiControlGrounding.Match(description!, _controls);
+            var fitting = UiControlGrounding.Meant(description!, _controls);
             var instead = fitting is not null
                 ? $"\"{fitting.Name}\" is control {IndexOfControl(fitting)}."
                 : "Pick the number whose name is what you want, or reach it another way if it is not listed.";
@@ -160,6 +161,9 @@ public sealed class VantageACI
         // LastGroundingMs after ExecuteAsync returns to feed its verbose log.
         _groundingMs = 0;
         UserTookOver = false;
+        _reads.Clear();
+        SavedPath = null;
+        LaunchIsUp = false;
 
         try
         {
@@ -194,6 +198,13 @@ public sealed class VantageACI
         // desktop-wide action makes the cached tree/coordinates stale.
         if (actionName != "batch" && !ComputerUseSession.IsScopedAction(actionName))
             _computerUse.Invalidate();
+
+        if (actionName != "batch" && _enterPressedFor is { } saved)
+        {
+            _enterPressedFor = null;
+            if (IrreversibleStep.IsPlainEnter(action))
+                return new ActionResult(ActionOutcome.Success, $"Enter was not pressed again: it was pressed after the path, and {saved} is saved");
+        }
 
         // Wrap dispatch in a try/catch so a failure deep in the Windows
         // automation stack (SetCursorPos returning FALSE, SendInput
@@ -277,6 +288,11 @@ public sealed class VantageACI
                 // ── Cheap no-ops / metadata signals ──
                 "screenshot"       => new ActionResult(ActionOutcome.Success, "screenshot refresh"),
                 "wait"             => await DoWaitAsync(action, ct),
+                // Turned into batches before they get here, unless something was missing.
+                "read_pages"       => new ActionResult(ActionOutcome.Failed, ActionRecipes.Usage(actionName)),
+                "calculate"        => new ActionResult(ActionOutcome.Failed, ActionRecipes.Usage(actionName)),
+                "notepad_file"     => new ActionResult(ActionOutcome.Failed, ActionRecipes.Usage(actionName)),
+                "days_between"     => await CountDaysAsync(action, ct),
                 "save_to_knowledge"=> HandleSaveToKnowledge(action),
 
                 // ── Vantage-specific clipboard write is async (uses SetClipboardText
@@ -316,8 +332,72 @@ public sealed class VantageACI
     /// <summary>True when the window had no readable text at all.</summary>
     internal bool LastReadUnavailable { get; private set; }
 
+    /// <summary>What the last read_text asked for that this page had already given matches for.</summary>
+    private HashSet<string> _lastReadResumed = new();
+
+    /// <summary>Whether the last read_text found this word, now or in an earlier read of the same page.</summary>
+    internal bool LastReadFound(string word) =>
+        _lastReadResumed.Contains(word.Trim().ToLowerInvariant())
+        || LastReadExcerpts.Any(excerpt => excerpt.Contains(word.Trim(), StringComparison.OrdinalIgnoreCase));
+
     /// <summary>The title of the window the last read_text read.</summary>
     internal string LastReadTitle { get; private set; } = "";
+
+    /// <summary>One window read during the action, with what the search found there.</summary>
+    internal sealed record TextRead(string Title, string Text, bool IsBrowser, IReadOnlyList<string> Excerpts, bool Unavailable, bool Read, bool Loaded, IReadOnlyList<string> Searches, Func<string, bool> Found)
+    {
+        /// <summary>The address, when read_pages opened the page.</summary>
+        public string? Url { get; init; }
+    }
+
+    /// <summary>Everything the last action read, in order. A batch can read several pages.</summary>
+    internal IReadOnlyList<TextRead> Reads => _reads;
+
+    private readonly List<TextRead> _reads = new();
+    private string _lastReadText = "";
+
+    /// <summary>The file the last action saved and found on disk, or null.</summary>
+    internal string? SavedPath { get; private set; }
+
+    /// <summary>True when the last launch brought its window or page up, so there is nothing left to wait for.</summary>
+    internal bool LaunchIsUp { get; private set; }
+
+    // Files this run wrote through its own save step: these alone may be written over.
+    private readonly HashSet<string> _savedByRun = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _recipeHints = new(StringComparer.Ordinal);
+    private const int MaxRecipeHints = 2;
+
+    private readonly Dictionary<string, int> _recipeFailures = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Counts a recipe that did not work and, when it is one too many, says what to do
+    /// instead. A run was offered the same broken recipe ten times, although typing the
+    /// sums one by one had worked in every run before it.
+    /// </summary>
+    private string NoteRecipeFailed(string recipe)
+    {
+        _recipeFailures[recipe] = _recipeFailures.GetValueOrDefault(recipe) + 1;
+        if (RecipeGivenUp(recipe) is not { } instead) return string.Empty;
+        _recipeHints[recipe] = MaxRecipeHints;
+        CommonUtils.LogDiagnostic("recipe-given-up", $"recipe={recipe} failures={_recipeFailures[recipe]}");
+        return ". " + instead;
+    }
+
+    /// <summary>What to do in place of a recipe that keeps failing in this run, or null while it may be used.</summary>
+    internal string? RecipeGivenUp(string recipe) =>
+        ActionRecipes.ByHand(recipe, _recipeFailures.GetValueOrDefault(recipe.Trim().ToLowerInvariant()));
+
+    /// <summary>A recipe the model has used needs no more pointing out.</summary>
+    internal void NoteRecipeUsed(string recipe) => _recipeHints[recipe] = MaxRecipeHints;
+
+    private string RecipeHint(string executable, bool isPage)
+    {
+        if (ActionRecipes.Hint(executable, isPage) is not var (recipe, text)) return string.Empty;
+        var given = _recipeHints.GetValueOrDefault(recipe);
+        if (given >= MaxRecipeHints) return string.Empty;
+        _recipeHints[recipe] = given + 1;
+        return text;
+    }
 
     /// <summary>Output Vantage itself produced, as opposed to what the model wrote down.</summary>
     internal IReadOnlyList<string> ToolOutput => _toolOutput;
@@ -330,7 +410,20 @@ public sealed class VantageACI
     {
         var searches = action.GetStringList("find");
         if (searches.Count == 0 && action.GetString("find") is { Length: > 0 } single) searches = new List<string> { single };
+        _lastReadText = "";
+        var result = await ReadFrontWindowAsync(action, searches);
+        var (excerpts, resumed) = (LastReadExcerpts, _lastReadResumed);
+        _reads.Add(new TextRead(LastReadTitle, _lastReadText, ForegroundWindowProbe.Read().IsBrowser, excerpts, LastReadUnavailable, result.Outcome == ActionOutcome.Success,
+            LaunchIsUp || !action.GetBool("just_opened", false), searches,
+            word => resumed.Contains(word.Trim().ToLowerInvariant()) || excerpts.Any(excerpt => excerpt.Contains(word.Trim(), StringComparison.OrdinalIgnoreCase)))
+        {
+            Url = action.GetString("page_url"),
+        });
+        return result;
+    }
 
+    private async Task<ActionResult> ReadFrontWindowAsync(AgentAction action, List<string> searches)
+    {
         var window = Vantage.Common.NativeInterop.GetForegroundWindow();
         LastReadTitle = ForegroundWindowProbe.Read().Title;
         var readName = FactLedger.PageLabel(LastReadTitle);
@@ -354,10 +447,23 @@ public sealed class VantageACI
             _readProgressPage = page;
             _readProgress.Clear();
         }
-        var resumed = searches.Any(search => _readProgress.ContainsKey(search.Trim().ToLowerInvariant()));
+        _lastReadResumed = searches.Select(search => search.Trim().ToLowerInvariant()).Where(_readProgress.ContainsKey).ToHashSet();
+        var resumed = _lastReadResumed.Count > 0;
 
         // Keys and tokens on screen are hidden before the model sees them.
         var text = SecretText.Redact(await PageTextReader.ReadAsync(window, ReadTextBudget));
+        if (action.GetBool("just_opened", false))
+        {
+            var lengthBefore = 0;
+            for (var look = 0; look < MaxFreshLooks && PageTextReader.ReadAgain(text, lengthBefore, searches); look++)
+            {
+                lengthBefore = text.Length;
+                await Task.Delay(FreshLookGapMs);
+                var later = SecretText.Redact(await PageTextReader.ReadAsync(window, ReadTextBudget));
+                if (later.Length > text.Length) text = later;
+            }
+        }
+        _lastReadText = text;
         LastReadUnavailable = text.Trim().Length < PageTextReader.MinUsableLength;
         LastReadExcerpts = PageTextReader.ExtractExcerpts(text, searches, _readProgress, out var moreMatches);
 
@@ -393,6 +499,8 @@ public sealed class VantageACI
             : $"the text of \"{readName}\" was read but contains no match. If that is the wrong window, bring the right one forward. Otherwise try a shorter or different search word.");
     }
 
+    private const int MaxFreshLooks = 4;
+    private const int FreshLookGapMs = 400;
     private string _readProgressPage = "";
     private readonly Dictionary<string, HashSet<string>> _readProgress = new();
 
@@ -606,6 +714,8 @@ public sealed class VantageACI
 
         // Ctrl+T leaves the cursor in the new tab's address bar, so the target
         // no longer needs finding.
+        if (await SaveIfPathInDialogAsync(action, ct) is { } savedInDialog) return savedInDialog;
+
         var intoAddressBar = text.Length > 0 && (TargetsAddressBar(action)
             || (_addressBarFocused && action.GetInt("control") is null && action.GetPoint() is null && string.IsNullOrWhiteSpace(description)));
         var inOwnTab = intoAddressBar && ClaimNewTab();
@@ -616,6 +726,9 @@ public sealed class VantageACI
             await Task.Delay(NewTabFocusDelayMs, ct);
         }
         if (intoAddressBar) _tabs.OnAddressUsed();
+        // A control, a point or a description is clicked first, which brings its window forward.
+        if (text.Length > 0 && action.GetInt("control") is null && action.GetPoint() is null && string.IsNullOrWhiteSpace(description)
+            && string.IsNullOrWhiteSpace(action.GetString("target_title")) && await NothingInFrontAsync(text, ct) is { } nowhere) return nowhere;
 
         if (!inOwnTab && TryResolveControlNumber(action, out var controlPoint) is { } resolved)
         {
@@ -639,6 +752,13 @@ public sealed class VantageACI
                     $"set {field.Role} \"{Truncate(field.Name, 40)}\" so it now holds \"{Truncate(SecretText.Redact(nowHolds), 80)}\"" +
                     (enter ? ", then pressed Enter" : ""));
             }
+
+            if (text.Length > 0 && UiControlGrounding.TypingRefusal(field, action.GetInt("control")!.Value, _controls) is { } refusal)
+                return new ActionResult(ActionOutcome.Failed, refusal);
+            // Before the click: it once opened a box in a window that the typing was then refused for.
+            if (CheckForegroundTarget(action, "type") is { } wrongWindow) return wrongWindow;
+            if (!ControlsUsable)
+                return new ActionResult(ActionOutcome.Failed, $"nothing was typed: \"{action.GetString("target_title")}\" is in front now, and control {action.GetInt("control")} belongs to the window that was. Use the newest FOREGROUND_CONTROLS.");
 
             WindowsAutomationService.LeftClick(controlPoint.X, controlPoint.Y);
             await Task.Yield();
@@ -679,6 +799,7 @@ public sealed class VantageACI
             : 0;
 
         if (enter) WindowsAutomationService.SendKey(Windows.System.VirtualKey.Enter);
+        else if (overwrite && typed > 0 && await SaveCorrectionAsync(typed, ct) is { } corrected) return corrected;
 
         return new ActionResult(ActionOutcome.Success, $"typed {typed} character(s)");
     }
@@ -766,23 +887,36 @@ public sealed class VantageACI
         }
         else
         {
-            if (string.IsNullOrWhiteSpace(description)) return new ActionResult(ActionOutcome.Failed, "scroll requires `description` or `control`");
-            coords = await GroundAsync(description, ct);
+            if (string.IsNullOrWhiteSpace(description) && !TextOnly) return new ActionResult(ActionOutcome.Failed, "scroll requires `description` or `control`");
+            coords = string.IsNullOrWhiteSpace(description) ? null : await GroundAsync(description, ct);
+            // Without a screenshot a place cannot be found from its description, but
+            // "the page" is nearly always the window in front, and its middle will do.
+            if (coords is null && TextOnly)
+            {
+                HoldingShift(() => WindowsAutomationService.ScrollFrontWindow(Math.Clamp(clicks, -20, 20) * 120));
+                return new ActionResult(ActionOutcome.Success, $"scrolled the window in front by {clicks}. WINDOW_TEXT shows the part now on screen");
+            }
         }
         if (coords is null) return new ActionResult(ActionOutcome.Failed, $"could not locate '{description}' for scroll");
 
         var wheelDelta = Math.Clamp(clicks, -20, 20) * 120;
-        var shift = action.GetBool("shift", false);
-        if (shift) WindowsAutomationService.KeyDown(Windows.System.VirtualKey.Shift);
-        try
-        {
-            WindowsAutomationService.Scroll(wheelDelta, coords.Value.x, coords.Value.y);
-        }
-        finally
-        {
-            if (shift) WindowsAutomationService.KeyUp(Windows.System.VirtualKey.Shift);
-        }
+        HoldingShift(() => WindowsAutomationService.Scroll(wheelDelta, coords.Value.x, coords.Value.y));
         return new ActionResult(ActionOutcome.Success, $"scrolled {clicks} at ({coords.Value.x}, {coords.Value.y})");
+
+        // Shift turns the wheel sideways.
+        void HoldingShift(Action scroll)
+        {
+            var shift = action.GetBool("shift", false);
+            if (shift) WindowsAutomationService.KeyDown(Windows.System.VirtualKey.Shift);
+            try
+            {
+                scroll();
+            }
+            finally
+            {
+                if (shift) WindowsAutomationService.KeyUp(Windows.System.VirtualKey.Shift);
+            }
+        }
     }
 
     private async Task<ActionResult> DoDragAsync(AgentAction action, CancellationToken ct)
@@ -1161,16 +1295,54 @@ public sealed class VantageACI
     /// <summary>Apps this run found not to be installed.</summary>
     internal MissingApps Missing { get; } = new();
 
+    private static readonly TimeSpan PageLoadBudget = TimeSpan.FromSeconds(4);
+
+    // The Calculator this run opened. One the user had open keeps their own sum.
+    private IntPtr _calculator;
+
     private async Task<ActionResult> DoLaunchAppAsync(AgentAction action, CancellationToken ct)
     {
         var executable = action.GetString("executable") ?? "";
         if (string.IsNullOrWhiteSpace(executable))
             return new ActionResult(ActionOutcome.Failed, "launch_app requires `executable` (path or file association)");
 
+        LaunchIsUp = false;
+        // A bare address goes to the browser the task names, if it names one.
+        var asked = executable;
+        var browser = WindowsAppManager.WebAddress(asked) is not null && WindowsAppManager.NamedBrowser(asked) is null
+            ? BrowserPolicy.BrowserNamedIn(_taskGoal) : null;
+        if (browser is not null && WindowsAppManager.BrowserWithAddress($"{browser} {asked.Trim()}") is not null) executable = $"{browser} {asked.Trim()}";
+        if (OpenAgain.InNotepad(asked, _savedByRun, _taskGoal) is { } inNotepad) executable = inNotepad;
+
+        // Every launch opens one more Calculator, and the new one covers the one in use.
+        var isCalculator = ActionRecipes.IsCalculatorApp(executable);
+        if (isCalculator && WindowsAppManager.ListVisibleWindows().FirstOrDefault(open => open.Handle == _calculator && RequiredToolUse.IsCalculatorWindow(open.Title)) is { } inUse
+            && WindowsAppManager.FocusWindow(inUse))
+        {
+            LaunchIsUp = true;
+            return new ActionResult(ActionOutcome.Success, $"Calculator was open already, so its window \"{inUse.Title}\" was brought to the front." + RecipeHint(executable, isPage: false));
+        }
+
+        // The model often opens Notepad itself before it asks for a file, and that blank window was left behind.
+        if (action.GetBool("blank_will_do", false)
+            && WindowsAppManager.GetFrontmostApp() is { } ready && ready.ProcessName.Equals("notepad", StringComparison.OrdinalIgnoreCase)
+            && await BlankDocumentAsync(BlankInFrontMs, ct) != IntPtr.Zero)
+        {
+            LaunchIsUp = true;
+            return new ActionResult(ActionOutcome.Success, "a blank Notepad document was in front already, so it is used");
+        }
+
+        var titlesBefore = WindowsAppManager.ListVisibleWindows().GroupBy(open => open.Handle).ToDictionary(open => open.Key, open => open.First().Title);
         var launch = await WindowsAppManager.LaunchAndFocusAppAsync(
             executable,
             timeoutMs: 8_000,
             ct: ct);
+        if (!launch.Started && executable != asked)
+        {
+            CommonUtils.LogDiagnostic("launch-named-browser-miss", $"browser={browser}");
+            executable = asked;
+            launch = await WindowsAppManager.LaunchAndFocusAppAsync(executable, timeoutMs: 8_000, ct: ct);
+        }
         if (!launch.Started)
         {
             var miss = await Task.Run(() => WindowsAppManager.WhyNotStarted(executable), ct);
@@ -1179,10 +1351,18 @@ public sealed class VantageACI
             return new ActionResult(ActionOutcome.Failed, MissingApps.Explain(executable, miss));
         }
         if (launch.Focused && launch.Window is { } window)
+        {
+            if (isCalculator) _calculator = window.Handle;
+            var isPage = WindowsAppManager.WebAddress(executable) is not null;
+            var readable = !isPage || await PageTextReader.WaitForPageAsync(window.Handle, PageLoadBudget, ct);
+            LaunchIsUp = SettlePolicy.IsUp(isPage, readable, titlesBefore.GetValueOrDefault(window.Handle), window.Title);
             return new ActionResult(ActionOutcome.Success,
-                $"launched and focused {executable} — window \"{window.Title}\"");
+                $"launched and focused {executable} — window \"{window.Title}\"" + (readable ? "." : ". Its text cannot be read yet, so it may still be loading.") + RecipeHint(executable, isPage));
+        }
         return new ActionResult(ActionOutcome.Success,
-            $"launched {executable}; no target window was focusable within 8 seconds");
+            $"launched {executable}, but its window did not come up within 8 seconds" +
+            (WindowsAppManager.GetFrontmostApp() is { } front && !string.IsNullOrWhiteSpace(front.Window.Title) ? $". In front now: \"{Truncate(front.Window.Title, 60)}\"." : ".") +
+            MissingApps.ReadAsText(executable));
     }
 
     private async Task<ActionResult> DoFocusAppAsync(AgentAction action, CancellationToken ct)
@@ -1450,6 +1630,256 @@ public sealed class VantageACI
         return new ActionResult(ActionOutcome.Success, $"drag {btn} ({fromX},{fromY}) -> ({toX},{toY})");
     }
 
+    private static readonly TimeSpan FocusReadBudget = TimeSpan.FromMilliseconds(800);
+    private static readonly TimeSpan AnswerReadBudget = TimeSpan.FromMilliseconds(1500);
+    private const int BlankDocumentMs = 2500;
+    private const int BlankInFrontMs = 400;
+    private const int SaveDialogMs = 4000;
+    private const int SavedMs = 6000;
+
+    private static string PlainLines(string text) => text.Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd('\n');
+
+    /// <summary>Types a sum into Calculator, waits for its answer and holds that against the sum worked out here.</summary>
+    private async Task<ActionResult> TypeSumAsync(string sum, CancellationToken ct)
+    {
+        var typed = await SumTyper.TypeAsync(new CalculatorDesk(ControlCenterLogical), sum, ct);
+        if (typed.Tries != 1) CommonUtils.LogDiagnostic("calculator-sum", $"tries={typed.Tries} answered={typed.Answer is not null} problem={typed.Problem}");
+        if (typed.Answer is not { } value) return new ActionResult(ActionOutcome.Failed, typed.Problem + NoteRecipeFailed(ActionRecipes.Calculate));
+        var answer = value.ToString("0.################", System.Globalization.CultureInfo.InvariantCulture);
+        LastReadTitle = typed.Title;
+        LastReadUnavailable = false;
+        LastReadExcerpts = new[] { $"{sum} {answer}" };
+        _reads.Add(new TextRead(typed.Title, typed.Text, false, LastReadExcerpts, false, true, true, Array.Empty<string>(), _ => true));
+        return new ActionResult(ActionOutcome.Success, $"{sum} {answer}");
+    }
+
+    /// <summary>Sets both dates on Calculator's date page and reads the days between them, held against the count made here.</summary>
+    private async Task<ActionResult> CountDaysAsync(AgentAction action, CancellationToken ct)
+    {
+        if (DaySpan.Date(action.GetString("from")) is not { } from || DaySpan.Date(action.GetString("to")) is not { } to)
+            return new ActionResult(ActionOutcome.Failed, ActionRecipes.Usage(ActionRecipes.DaysBetween));
+        var watch = Stopwatch.StartNew();
+        var span = await DaySpan.CountAsync(new CalculatorDesk(ControlCenterLogical), from, to, ct);
+        CommonUtils.LogDiagnostic("calculator-days", $"clicks={span.Clicks} answered={span.Days is not null} elapsed={watch.ElapsedMilliseconds}ms problem={span.Problem}");
+        if (span.Days is not { } days) return new ActionResult(ActionOutcome.Failed, span.Problem + NoteRecipeFailed(ActionRecipes.DaysBetween));
+        var answer = $"From {DaySpan.Written(from)} to {DaySpan.Written(to)}: {days} days (Calculator shows: {span.Shown})";
+        LastReadTitle = span.Title;
+        LastReadUnavailable = false;
+        LastReadExcerpts = new[] { answer };
+        _reads.Add(new TextRead(span.Title, span.Text, false, LastReadExcerpts, false, true, true, Array.Empty<string>(), _ => true));
+        return new ActionResult(ActionOutcome.Success, answer);
+    }
+
+    /// <summary>A file step whose failure counts against notepad_file, unless the path itself was refused.</summary>
+    private async Task<ActionResult> CountedAsync(Func<string, Task<ActionResult>> step, string path)
+    {
+        var allowed = Directory.Exists(Path.GetDirectoryName(path)) && (_savedByRun.Contains(path) || !File.Exists(path));
+        var result = await step(path);
+        return allowed && result.Outcome == ActionOutcome.Failed
+            ? new ActionResult(ActionOutcome.Failed, result.Description + NoteRecipeFailed(ActionRecipes.NotepadFile))
+            : result;
+    }
+
+    private sealed class CalculatorDesk(Func<UiControl, (int X, int Y)> pointOf) : ICalendarDesk
+    {
+        public Task<IReadOnlyList<UiControl>> ControlsAsync(IntPtr window) => UiControlGrounding.SnapshotAsync(window, AnswerReadBudget);
+        public void Click(UiControl control)
+        {
+            var (x, y) = pointOf(control);
+            WindowsAutomationService.LeftClick(x, y);
+        }
+        private readonly Stopwatch _watch = Stopwatch.StartNew();
+        public (IntPtr Window, string Title) Front => (Vantage.Common.NativeInterop.GetForegroundWindow(), ForegroundWindowProbe.Read().Title);
+        public long ElapsedMs => _watch.ElapsedMilliseconds;
+        public Task<string> ReadAsync(IntPtr window) => PageTextReader.ReadAsync(window, AnswerReadBudget);
+        public async Task TypeAsync(string text, CancellationToken ct) => await WindowsAppManager.TypeTextAsync(text, 0, ct);
+        public void Press(string combo) => WindowsAppManager.PressKey(combo);
+        public Task WaitAsync(int ms, CancellationToken ct) => Task.Delay(ms, ct);
+    }
+
+    /// <summary>
+    /// Puts text into a blank Notepad document, or into the file itself when this run
+    /// wrote it, and makes sure the document holds exactly that before it is saved.
+    /// </summary>
+    private async Task<ActionResult> WriteDocumentAsync(string text, string path, CancellationToken ct)
+    {
+        var again = _savedByRun.Contains(path);
+        if (!Directory.Exists(Path.GetDirectoryName(path)))
+            return new ActionResult(ActionOutcome.Failed, $"nothing was written: the folder {Path.GetDirectoryName(path)} does not exist. Create it first, with {ShellDialect.Action}, then send this again");
+        if (!again && File.Exists(path))
+            return new ActionResult(ActionOutcome.Failed, $"nothing was written: {path} exists already and this run did not write it. If the task means it to be replaced, open it with launch_app and change it there. Otherwise list this in not_done");
+        if (again) await WindowsAppManager.LaunchAndFocusAppAsync($"notepad.exe \"{path}\"", timeoutMs: 5_000, ct: ct);
+        if (WindowsAppManager.GetFrontmostApp() is not { } front || !front.ProcessName.Equals("notepad", StringComparison.OrdinalIgnoreCase))
+            return new ActionResult(ActionOutcome.Failed, "nothing was written: Notepad did not come to the front");
+        var window = front.Window.Handle;
+
+        if (again)
+        {
+            if (!ForegroundWindowProbe.Read().Title.TrimStart('*').StartsWith(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase))
+                return new ActionResult(ActionOutcome.Failed, $"nothing was written: {path} did not open in Notepad");
+            await ClearFocusedFieldAsync();
+        }
+        else
+        {
+            window = await BlankDocumentAsync(1_000, ct);
+            if (window == IntPtr.Zero)
+            {
+                if (WindowsAppManager.GetFrontmostApp() is not { } now || !now.ProcessName.Equals("notepad", StringComparison.OrdinalIgnoreCase))
+                    return new ActionResult(ActionOutcome.Failed, "nothing was written: another window came in front of Notepad");
+                WindowsAppManager.PressKey("ctrl+n");
+                window = await BlankDocumentAsync(BlankDocumentMs, ct);
+            }
+            if (window == IntPtr.Zero) return new ActionResult(ActionOutcome.Failed, "nothing was written: Notepad did not open a blank document");
+        }
+
+        var wanted = PlainLines(text);
+        string? holds = null;
+        for (var tries = 1; tries <= 2; tries++)
+        {
+            await WindowsAppManager.TypeTextAsync(text, 0, ct);
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < 3_000 + text.Length * 3)
+            {
+                await Task.Delay(80, ct);
+                holds = await PageTextReader.FocusedTextAsync(window, text.Length + 200, FocusReadBudget);
+                if (holds is not null && PlainLines(holds) == wanted)
+                    return new ActionResult(ActionOutcome.Success, $"typed {text.Length} characters into {(again ? path : "a new Notepad document")}");
+            }
+            // Only keys that got lost are worth typing again, and only into the document this step just filled.
+            if (tries == 2 || holds is null || PlainLines(holds).Length >= wanted.Length || Vantage.Common.NativeInterop.GetForegroundWindow() != window) break;
+            CommonUtils.LogDiagnostic("notepad-typed-again", $"wanted={wanted.Length} holds={holds.Length}");
+            await ClearFocusedFieldAsync();
+        }
+        return new ActionResult(ActionOutcome.Failed, holds is null
+            ? "the text was typed into a new Notepad document, but it could not be read back, so it is not saved. Check it, then save it with ctrl+s"
+            : "the Notepad document does not hold exactly what was typed, so it is not saved. Notepad may have corrected a word. Compare WINDOW_TEXT with your text, correct it, then save it with ctrl+s");
+    }
+
+    /// <summary>Waits for a document with a caret in it, no text and no file behind it.</summary>
+    private static async Task<IntPtr> BlankDocumentAsync(int waitMs, CancellationToken ct)
+    {
+        var seen = IntPtr.Zero;
+        var watch = Stopwatch.StartNew();
+        do
+        {
+            // Looked up each time: a new window can cover the one that was in front.
+            var window = Vantage.Common.NativeInterop.GetForegroundWindow();
+            var title = ForegroundWindowProbe.Read().Title;
+            var held = await PageTextReader.FocusedTextAsync(window, 16, FocusReadBudget);
+            var written = held is null ? 0 : PlainLines(held).Length;
+            // Something is written here already, so waiting longer changes nothing.
+            if (written > 0 && watch.ElapsedMilliseconds > 400) return IntPtr.Zero;
+            var blank = held is not null && written == 0 && !title.StartsWith('*') && SavedFileTitle.SavedName(title) is null
+                && title.Contains("Notepad", StringComparison.OrdinalIgnoreCase);
+            if (blank && window == seen) return window;
+            seen = blank ? window : IntPtr.Zero;
+            await Task.Delay(60, ct);
+        }
+        while (watch.ElapsedMilliseconds < waitMs);
+        return IntPtr.Zero;
+    }
+
+    /// <summary>Saves the document in front under this path, through the app's own Save dialog, and checks that it is on disk.</summary>
+    private async Task<ActionResult> SaveDocumentAsync(string path, CancellationToken ct)
+    {
+        var name = Path.GetFileName(path);
+        var title = ForegroundWindowProbe.Read().Title;
+        var started = DateTime.UtcNow;
+        if (_savedByRun.Contains(path) && title.TrimStart('*').StartsWith(name, StringComparison.OrdinalIgnoreCase))
+        {
+            WindowsAppManager.PressKey("ctrl+s");
+            return await OnDiskAsync(path, IntPtr.Zero, started, ct) ?? new ActionResult(ActionOutcome.Failed, $"{path} was changed in Notepad, but it could not be confirmed that it is saved");
+        }
+        if (File.Exists(path) && !_savedByRun.Contains(path))
+            return new ActionResult(ActionOutcome.Failed, $"not saved: {path} exists already and this run did not write it");
+        if (!SavedFileTitle.IsSaveDialog(title))
+        {
+            WindowsAppManager.PressKey(SavedFileTitle.SavedName(title) is null ? "ctrl+s" : "ctrl+shift+s");
+            var watch = Stopwatch.StartNew();
+            while (!SavedFileTitle.IsSaveDialog(ForegroundWindowProbe.Read().Title))
+            {
+                if (watch.ElapsedMilliseconds > SaveDialogMs)
+                    return new ActionResult(ActionOutcome.Failed, $"not saved: no Save dialog came up. In front now: \"{Truncate(ForegroundWindowProbe.Read().Title, 60)}\"");
+                await Task.Delay(50, ct);
+            }
+        }
+        return await SaveInDialogAsync(path, ct)
+            ?? new ActionResult(ActionOutcome.Failed, "not saved: the Save dialog is open, but its file name box could not be filled. Type the whole path into it and press Enter");
+    }
+
+    /// <summary>
+    /// Fills the open Save dialog with a whole path, presses Enter and waits for the
+    /// file. Null when the box cannot be filled this way, with nothing pressed.
+    /// </summary>
+    private async Task<ActionResult?> SaveInDialogAsync(string path, CancellationToken ct)
+    {
+        var dialog = Vantage.Common.NativeInterop.GetForegroundWindow();
+        UiControl? field = null;
+        var watch = Stopwatch.StartNew();
+        while (field is null && watch.ElapsedMilliseconds < 2_500)
+        {
+            field = (await UiControlGrounding.SnapshotAsync(dialog, TimeSpan.FromSeconds(2)))
+                .FirstOrDefault(control => control is { Role: "edit", Enabled: true } && control.Name.StartsWith("File name", StringComparison.OrdinalIgnoreCase));
+            if (field is null) await Task.Delay(100, ct);
+        }
+        // In quotes the name is taken as it is: a dialog set to *.txt adds .txt to other names.
+        var written = Path.GetExtension(path).Equals(".txt", StringComparison.OrdinalIgnoreCase) ? path : $"\"{path}\"";
+        if (field is null || UiControlGrounding.SetFieldValue(dialog, field, written, replace: true) != written) return null;
+        await Task.Delay(FieldEnterDelayMs, ct);
+        if (Vantage.Common.NativeInterop.GetForegroundWindow() != dialog) return null;
+        var started = DateTime.UtcNow;
+        WindowsAutomationService.SendKey(Windows.System.VirtualKey.Enter);
+        return await OnDiskAsync(path, dialog, started, ct)
+            ?? new ActionResult(ActionOutcome.Failed, $"typed {path} into the file name box and pressed Enter, but the file is not saved yet. In front now: \"{Truncate(ForegroundWindowProbe.Read().Title, 60)}\"" +
+                (File.Exists(path) ? ". A file of that name exists already, so Windows may be asking whether to replace it: agree only if the task means that" : ""));
+    }
+
+    /// <summary>Waits until the file is there and newer than <paramref name="started"/>, or gives null.</summary>
+    private async Task<ActionResult?> OnDiskAsync(string path, IntPtr dialog, DateTime started, CancellationToken ct)
+    {
+        var watch = Stopwatch.StartNew();
+        var agreed = false;
+        while (watch.ElapsedMilliseconds < SavedMs)
+        {
+            await Task.Delay(60, ct);
+            var front = Vantage.Common.NativeInterop.GetForegroundWindow();
+            var file = new FileInfo(path);
+            if (file.Exists && file.LastWriteTimeUtc >= started.AddSeconds(-1) && front != dialog)
+            {
+                SavedPath = path;
+                _savedByRun.Add(path);
+                return new ActionResult(ActionOutcome.Success, $"saved {path} ({file.Length} bytes on disk)");
+            }
+            if (dialog == IntPtr.Zero || front == dialog || !ForegroundWindowProbe.Read().Title.StartsWith("Confirm", StringComparison.OrdinalIgnoreCase)) continue;
+            // Asking whether to replace a file. That is for the model to decide, except for one this run wrote.
+            if (!_savedByRun.Contains(path)) return null;
+            if (agreed) continue;
+            agreed = true;
+            WindowsAppManager.PressKey("alt+y");
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// A whole path typed into an open Save dialog is always followed by Save, so both
+    /// are done at once. Null when the action is not that, or asks not to press Enter.
+    /// </summary>
+    private async Task<ActionResult?> SaveIfPathInDialogAsync(AgentAction action, CancellationToken ct)
+    {
+        if (SavedFileTitle.PathTyped(action) is not { } path || !SavedFileTitle.IsSaveDialog(ForegroundWindowProbe.Read().Title)) return null;
+        if (action.Raw.TryGetProperty("enter", out var enter) && enter.ValueKind == JsonValueKind.False) return null;
+        if (action.GetInt("control") is { } number && (number < 0 || number >= _controls.Count || !_controls[number].Name.StartsWith("File name", StringComparison.OrdinalIgnoreCase))) return null;
+        var result = await SaveInDialogAsync(path, ct);
+        if (SavedPath is not null) _enterPressedFor = path;
+        return result;
+    }
+
+    // Said once for each file: a table may be meant to have rows of its own kind.
+    private readonly HashSet<string> _misfitsTold = new(StringComparer.OrdinalIgnoreCase);
+
+    // The file whose save already included Enter. One more would go into the document.
+    private string? _enterPressedFor;
+
     private async Task<ActionResult> DoTypeTextAsync(AgentAction action, CancellationToken ct)
     {
         if (CheckForegroundTarget(action, "type_text") is { } targetFailure)
@@ -1458,6 +1888,17 @@ public sealed class VantageACI
         var text = action.GetString("text") ?? "";
         if (text.Length == 0)
             return new ActionResult(ActionOutcome.Failed, "type_text requires non-empty `text`");
+        if (action.GetBool("read_answer", false)) return await TypeSumAsync(text, ct);
+        if (action.GetBool("new_document", false) && action.GetString("save_path") is { } table
+            && SavedFileCheck.MisfitRows(text, table) is { } misfit && _misfitsTold.Add(table))
+        {
+            CommonUtils.LogDiagnostic("table-misfit", $"file={Path.GetExtension(table)} chars={text.Length}");
+            return new ActionResult(ActionOutcome.Failed, $"nothing was written: {misfit} Send the step again with the corrected text");
+        }
+        if (action.GetBool("new_document", false)) return await CountedAsync(path => WriteDocumentAsync(text, path, ct), action.GetString("save_path") ?? "");
+        if (action.GetBool("save_as", false)) return await CountedAsync(path => SaveDocumentAsync(path, ct), text);
+        if (await SaveIfPathInDialogAsync(action, ct) is { } savedInDialog) return savedInDialog;
+        if (string.IsNullOrWhiteSpace(action.GetString("target_title")) && await NothingInFrontAsync(text, ct) is { } nowhere) return nowhere;
         if (_addressBarFocused && ClaimNewTab())
         {
             WindowsAppManager.PressKey(ShellDialect.MainKey + "+t");
@@ -1474,10 +1915,42 @@ public sealed class VantageACI
             Math.Clamp(delay, 0, 1000),
             ct);
         var expected = text.EnumerateRunes().Count();
+        if (typed == expected && action.GetBool("overwrite", false) && await SaveCorrectionAsync(typed, ct) is { } corrected) return corrected;
         return new ActionResult(typed == expected ? ActionOutcome.Success : ActionOutcome.Failed,
             typed == expected
                 ? $"typed {typed} character(s)"
                 : $"typed only {typed} of {expected} character(s) before SendInput failed");
+    }
+
+    /// <summary>
+    /// Saves a file of this run whose whole text was just replaced, or gives null when the
+    /// window holds none. A table was put in the right order and then left unsaved, so the
+    /// wrong one stayed on disk.
+    /// </summary>
+    private async Task<ActionResult?> SaveCorrectionAsync(int typed, CancellationToken ct)
+    {
+        if (SavedFileTitle.FileOfRun(ForegroundWindowProbe.Read().Title, _savedByRun) is not { } path) return null;
+        var started = DateTime.UtcNow;
+        WindowsAppManager.PressKey("ctrl+s");
+        var saved = await OnDiskAsync(path, IntPtr.Zero, started, ct);
+        CommonUtils.LogDiagnostic("correction-saved", $"file={Path.GetFileName(path)} saved={saved is not null}");
+        return saved is null
+            ? new ActionResult(ActionOutcome.Success, $"typed {typed} character(s) in place of the whole text, but {Path.GetFileName(path)} is not saved yet: press ctrl+s")
+            : new ActionResult(ActionOutcome.Success, $"typed {typed} character(s) in place of the whole text and {saved.Description}");
+    }
+
+    /// <summary>Why there is nothing to type into now, or null. Between two windows none is in front for a moment.</summary>
+    private static async Task<ActionResult?> NothingInFrontAsync(string text, CancellationToken ct)
+    {
+        string? why = null;
+        for (var look = 0; look < 8; look++)
+        {
+            why = ShellPanels.NothingToTypeInto(text, WindowLookup.ClassInFront());
+            if (why is null) return null;
+            await Task.Delay(50, ct);
+        }
+        CommonUtils.LogDiagnostic("typing-nowhere", $"chars={text.Length}");
+        return new ActionResult(ActionOutcome.Failed, why!);
     }
 
     private ActionResult DoPressKey(AgentAction action)
@@ -1705,7 +2178,7 @@ public sealed class VantageACI
                 return new ActionResult(
                     result.Outcome,
                     $"batch stopped at step {index + 1}/{steps.Count} `{step.Action}`: {result.Description}; " +
-                    string.Join(", ", summaries));
+                    string.Join(", ", summaries) + BatchFindings());
             }
 
             if (index < steps.Count - 1)
@@ -1717,7 +2190,17 @@ public sealed class VantageACI
 
         return new ActionResult(
             ActionOutcome.Success,
-            $"batch completed {steps.Count}/{steps.Count}: {string.Join(", ", summaries)}");
+            $"batch completed {steps.Count}/{steps.Count}: {string.Join(", ", summaries)}" + BatchFindings());
+    }
+
+    /// <summary>What a batch read and saved, which its list of steps does not say.</summary>
+    private string BatchFindings()
+    {
+        var parts = _reads.Select(read => RequiredToolUse.IsCalculatorWindow(read.Title) && read.Excerpts.Count > 0
+            ? read.Excerpts[0]
+            : $"\"{Truncate(FactLedger.PageLabel(read.Title), 60)}\": " + (read.Excerpts.Count == 0 ? read.Loaded ? "nothing found" : "it had not finished loading, so read it again with read_text" : $"{read.Excerpts.Count} passage(s), now in TEXT_READ")).ToList();
+        if (SavedPath is not null) parts.Add($"saved {SavedPath}");
+        return parts.Count == 0 ? string.Empty : ". " + string.Join("; ", parts);
     }
 
     private static readonly HashSet<string> ObservationConsumers = new(StringComparer.OrdinalIgnoreCase)
@@ -1735,7 +2218,11 @@ public sealed class VantageACI
     {
         for (var index = 0; index < steps.Count; index++)
         {
-            if (BatchableActions.Contains(steps[index].Action)) continue;
+            // Only right after a launch, which waits for the page: after a typed sum or a
+            // click, the window would be read before it had changed.
+            if (BatchableActions.Contains(steps[index].Action)
+                && (!steps[index].Action.Trim().Equals("read_text", StringComparison.OrdinalIgnoreCase)
+                    || (index > 0 && steps[index - 1].Action.Trim().Equals("launch_app", StringComparison.OrdinalIgnoreCase)))) continue;
             return $"nothing in the batch ran: step {index + 1}/{steps.Count} is `{steps[index].Action}`, which cannot go in a batch. " +
                    $"Send the steps before it as a batch or one by one, then `{steps[index].Action}` as an action of its own.";
         }

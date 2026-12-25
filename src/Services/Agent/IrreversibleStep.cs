@@ -220,6 +220,10 @@ internal static class IrreversibleStep
         return TrailingButton.Replace(text, string.Empty);
     }
 
+    /// <summary>True for Enter pressed on its own.</summary>
+    internal static bool IsPlainEnter(AgentAction step) =>
+        step.Action.Trim().ToLowerInvariant() is "key" or "press_key" or "hotkey" && Keys(step) is ({ Count: 0 }, "enter" or "return");
+
     private static (List<string> Modifiers, string Leaf) Keys(AgentAction step)
     {
         var raw = step.GetStringList("keys");

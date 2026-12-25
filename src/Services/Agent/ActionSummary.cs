@@ -30,6 +30,7 @@ internal static class ActionSummary
             "kill_process" => "Ending a program",
             ShellDialect.Action => $"Running a {ShellDialect.Name} command",
             "read_text" => "Reading the window",
+            ActionRecipes.DaysBetween => "Counting days in Calculator",
             "list_windows" or "get_window_state" or "list_apps" or "list_processes" or "frontmost_app" or "displays" or "cursor_position" => "Checking what is open",
             "wait" or "wait_for_app" => "Waiting",
             "screenshot" => "Looking at the screen",
@@ -48,7 +49,7 @@ internal static class ActionSummary
         "click" or "double_click" or "right_click" or "click_xy" or "type" or "type_text" or "key" or "press_key" or "hotkey"
             or "scroll" or "scroll_xy" or "drag" or "drag_xy" or "move_mouse" or "highlight_text_span"
             or "click_element" or "click_window_xy" or "scroll_window" or "drag_window" or "set_value"
-            or "type_window_text" or "press_window_key" => true,
+            or "type_window_text" or "press_window_key" or ActionRecipes.DaysBetween => true,
         _ => false,
     };
 
@@ -56,6 +57,11 @@ internal static class ActionSummary
     {
         var steps = action.GetActionList("steps");
         if (steps.Count == 0) return "Doing several steps";
+        if (steps.Any(step => step.Action.Trim().Equals(ActionRecipes.DaysBetween, StringComparison.OrdinalIgnoreCase))) return "Counting days in Calculator";
+        if (steps.Any(step => step.GetBool("read_answer", false))) return "Working out sums in Calculator";
+        if (steps.Any(step => step.GetBool("save_as", false))) return "Writing a file in Notepad";
+        if (steps.Count(step => step.Action.Trim().Equals("read_text", StringComparison.OrdinalIgnoreCase)) is > 0 and var pages)
+            return pages == 1 ? "Opening and reading a page" : $"Opening and reading {pages} pages";
         var first = For(steps[0], controls);
         return steps.Count == 1 ? first : $"{steps.Count} steps, starting with {char.ToLowerInvariant(first[0])}{first[1..]}";
     }

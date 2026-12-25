@@ -28,6 +28,8 @@ public sealed class LmmRequest
     public double Temperature { get; init; } = 0.0;
     public List<JsonObject> Messages { get; init; } = new();
     public bool UseThinking { get; init; } = false;
+    /// <summary>Lets a model whose thinking Vantage turns off think for this one reply.</summary>
+    public bool AllowThinking { get; init; }
 }
 
 public sealed class LmmResponse
@@ -435,12 +437,14 @@ public sealed class OpenAICompatEngine : LMMEngine
         }
 
         var hiddenThinker = HiddenThinking.ContainsKey(key);
+        var turnedOff = SuppressThinking.TryGetValue(key, out var learned) && learned;
+        var thinkOnce = turnedOff && request.AllowThinking;
         var reply = await SendAsync(
-            hiddenThinker ? request.MaxTokens + HiddenThinkingAllowance : request.MaxTokens,
-            SuppressThinking.TryGetValue(key, out var learned) && learned,
+            hiddenThinker || thinkOnce ? request.MaxTokens + HiddenThinkingAllowance : request.MaxTokens,
+            turnedOff && !thinkOnce,
             wantLowEffort: hiddenThinker);
 
-        if (reply.Response.ThinkingTokens > 0 && !HiddenThinking.ContainsKey(key))
+        if (reply.Response.ThinkingTokens > 0 && !thinkOnce && !HiddenThinking.ContainsKey(key))
         {
             HiddenThinking[key] = true;
             RememberCapabilities();
@@ -448,7 +452,7 @@ public sealed class OpenAICompatEngine : LMMEngine
                 $"model={Model} thinking_tokens={reply.Response.ThinkingTokens} finish={reply.FinishReason}; allowing {HiddenThinkingAllowance} more tokens and effort={HiddenThinkingEffort} for later calls");
         }
 
-        if (reply.Response.CutOff && reply.Response.ThinkingTokens > 0 && !hiddenThinker)
+        if (reply.Response.CutOff && reply.Response.ThinkingTokens > 0 && !hiddenThinker && !thinkOnce)
         {
             // Gemini 3.8 Flash thought through most of the 2048 tokens on the
             // hardest steps of a run and stopped a few words into its action,
@@ -467,7 +471,7 @@ public sealed class OpenAICompatEngine : LMMEngine
             CommonUtils.LogDiagnostic("llm-reasoning-model-detected",
                 $"model={Model} content_empty={string.IsNullOrWhiteSpace(reply.Response.Text)} finish={reply.FinishReason}; disabling thinking for later calls");
         }
-        else if (reply.HadReasoning && TakesReasoningField(BaseUrl) && StillThinks.TryAdd(key, 0))
+        else if (reply.HadReasoning && !thinkOnce && TakesReasoningField(BaseUrl) && StillThinks.TryAdd(key, 0))
         {
             // Says in the log whether turning it off worked, once for each model.
             CommonUtils.LogDiagnostic("llm-thinking-still-on",

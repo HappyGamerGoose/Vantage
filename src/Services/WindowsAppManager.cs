@@ -113,6 +113,8 @@ public static class WindowsAppManager
 
     public static bool FocusWindow(WindowInfo w)
     {
+        if (NativeInterop.GetForegroundWindow() != w.Handle && !Agent.ShellPanels.IsPanel(ProcessNameOf(w)))
+            Agent.ShellPanels.Close(() => Agent.ForegroundWindowProbe.Read().ProcessName, () => PressKey("escape"), Thread.Sleep);
         ShowWindow(w.Handle,
             NativeInterop.IsIconic(w.Handle) ? SW_RESTORE : NativeInterop.SW_SHOW);
         NativeInterop.BringWindowToTop(w.Handle);
@@ -163,6 +165,10 @@ public static class WindowsAppManager
     public static bool CloseWindowByTitle(string titleContains) =>
         FindWindowByTitle(titleContains) is { } w && CloseWindow(w);
 
+    // A program keeps the folder it was started in open. Started in Vantage's own,
+    // a Notepad left behind by a run kept Vantage from being replaced or updated.
+    private static readonly string LaunchFolder = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
     /// <summary>
     /// Polls up to <paramref name="timeoutSeconds"/> for a window whose
     /// title contains the given substring. Returns the match or null.
@@ -189,12 +195,14 @@ public static class WindowsAppManager
         try
         {
             var trimmed = executable.Trim();
-            if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
-                trimmed.Contains("://") ||
-                File.Exists(trimmed))
+            if (BrowserWithAddress(trimmed) is { } page)
             {
-                Process.Start(new ProcessStartInfo { FileName = trimmed, UseShellExecute = true });
+                StartByName(page.Program, page.Arguments);
+                return true;
+            }
+            if (WholeAddress.IsMatch(trimmed) || File.Exists(trimmed))
+            {
+                Process.Start(new ProcessStartInfo { FileName = trimmed, UseShellExecute = true, WorkingDirectory = LaunchFolder });
                 return true;
             }
 
@@ -227,7 +235,7 @@ public static class WindowsAppManager
     /// </summary>
     public static LaunchMiss WhyNotStarted(string executable)
     {
-        var name = executable.Trim().Trim('"');
+        var name = BrowserWithAddress(executable)?.Program ?? executable.Trim().Trim('"');
         if (File.Exists(name) || Directory.Exists(name)) return new LaunchMiss(false, Array.Empty<string>());
         var shortcuts = SystemFacts.InstalledApps().Apps;
         if (SystemFacts.InstalledPath(name, shortcuts) is not null) return new LaunchMiss(false, Array.Empty<string>());
@@ -249,7 +257,7 @@ public static class WindowsAppManager
         const int FileNotFound = 2, PathNotFound = 3;
         try
         {
-            Process.Start(new ProcessStartInfo { FileName = file, Arguments = arguments, UseShellExecute = true });
+            Process.Start(new ProcessStartInfo { FileName = file, Arguments = arguments, UseShellExecute = true, WorkingDirectory = LaunchFolder });
         }
         // Any other error, such as a declined administrator prompt, stands.
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode is FileNotFound or PathNotFound)
@@ -257,7 +265,7 @@ public static class WindowsAppManager
             if (SystemFacts.InstalledPath(file, SystemFacts.InstalledApps().Apps) is { } path)
             {
                 CommonUtils.LogDiagnostic("launch-from-start-menu", $"name={file} path={path}");
-                Process.Start(new ProcessStartInfo { FileName = path, Arguments = arguments, UseShellExecute = true });
+                Process.Start(new ProcessStartInfo { FileName = path, Arguments = arguments, UseShellExecute = true, WorkingDirectory = LaunchFolder });
                 return;
             }
             // An app from the Store has no program Windows finds by name. Paint 3D
@@ -548,27 +556,21 @@ public static class WindowsAppManager
         if (string.IsNullOrWhiteSpace(executable))
             return new AppLaunchResult(false, false, null);
 
-        var before = ListVisibleWindows()
-            .Select(window => window.Handle)
-            .ToHashSet();
+        var titlesBefore = new Dictionary<IntPtr, string>();
+        foreach (var window in ListVisibleWindows()) titlesBefore[window.Handle] = window.Title;
         if (!LaunchApp(executable))
             return new AppLaunchResult(false, false, null);
+        if (WebAddress(executable) is not null)
+            return await FocusWebPageAsync(titlesBefore, NamedBrowser(executable), Math.Clamp(timeoutMs, 500, 15_000), ct);
 
-        var deadline = DateTimeOffset.UtcNow.AddMilliseconds(
-            Math.Clamp(timeoutMs, 500, 15_000));
+        var budget = Math.Clamp(timeoutMs, 500, 15_000);
+        var waited = System.Diagnostics.Stopwatch.StartNew();
         WindowInfo? lastCandidate = null;
-        while (DateTimeOffset.UtcNow < deadline)
+        while (waited.ElapsedMilliseconds < budget)
         {
             ct.ThrowIfCancellationRequested();
-            var windows = ListVisibleWindows();
-            var newWindows = windows
-                .Where(window => !before.Contains(window.Handle))
-                .ToList();
-            lastCandidate = newWindows.FirstOrDefault(window =>
-                    WindowMatchesLaunchTarget(window, executable))
-                ?? windows.FirstOrDefault(window =>
-                    WindowMatchesLaunchTarget(window, executable))
-                ?? (newWindows.Count == 1 ? newWindows[0] : null);
+            lastCandidate = PickAppWindow(ListVisibleWindows(), titlesBefore, executable,
+                window => WindowMatchesLaunchTarget(window, executable), waited.ElapsedMilliseconds);
 
             if (lastCandidate is not null && FocusWindow(lastCandidate))
                 return new AppLaunchResult(true, true, lastCandidate);
@@ -579,7 +581,185 @@ public static class WindowsAppManager
         return new AppLaunchResult(true, false, lastCandidate);
     }
 
-    internal static bool WindowMatchesLaunchTarget(WindowInfo window, string executable)
+    // How long an open window gets to show the new document it was asked for.
+    private const int NewDocumentMs = 1_500;
+
+    /// <summary>
+    /// The window a launched app is in: a new one, or one that was already open.
+    /// An open Notepad puts the new document in a tab of the same window a moment
+    /// later. Taken at once, the window still named summary.txt, so a run typed
+    /// that file's last line into an untitled document and never saved it.
+    /// </summary>
+    internal static WindowInfo? PickAppWindow(
+        IReadOnlyList<WindowInfo> windows, IReadOnlyDictionary<IntPtr, string> titlesBefore, string executable,
+        Func<WindowInfo, bool> matches, long elapsedMs)
+    {
+        var opened = windows.Where(window => !titlesBefore.ContainsKey(window.Handle)).ToList();
+        if (opened.FirstOrDefault(matches) is { } fresh) return fresh;
+        var alreadyOpen = windows.Where(window => titlesBefore.ContainsKey(window.Handle) && matches(window)).ToList();
+        if (alreadyOpen.FirstOrDefault(window => titlesBefore[window.Handle] != window.Title) is { } changed) return changed;
+        if (alreadyOpen.FirstOrDefault() is not { } same) return opened.Count == 1 ? opened[0] : null;
+        // Calculator always opens another window, which took the front from the old one
+        // a moment after the first sum was typed there.
+        var opensAnother = ShellDialect.IsCalculator(same.Title);
+        var showsDocument = same.Title.Contains(" - ", StringComparison.Ordinal);
+        var askedFor = System.IO.Path.GetFileName(executable.Trim().Trim('"'));
+        var showsWhatWasAsked = askedFor.Contains('.') && same.Title.Contains(askedFor, StringComparison.OrdinalIgnoreCase);
+        return (showsDocument || opensAnother) && !showsWhatWasAsked && elapsedMs < NewDocumentMs ? null : same;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex WholeAddress = new(
+        @"^[a-z][a-z0-9+.-]+:(?://|https?://)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex ProgramThenAddress = new(
+        @"^(?:start\s+(?:""""\s+)?)?(?:""(?<program>[^""]+)""|(?<program>[^""]+?))\s+(?<options>(?:--?[^\s""]+\s+)*)""?(?<address>https?://[^\s""]+)""?$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// A browser named together with the page it should open, or null. The whole of
+    /// "msedge https://…" was started as if it were one address, which failed, and
+    /// Edge was then listed as an app this computer does not have.
+    /// </summary>
+    internal static (string Program, string Arguments, string Address)? BrowserWithAddress(string target)
+    {
+        var match = ProgramThenAddress.Match(target.Trim());
+        if (!match.Success) return null;
+        var program = match.Groups["program"].Value.Trim();
+        program = program.ToLowerInvariant() switch
+        {
+            "edge" or "microsoft edge" => "msedge",
+            "google chrome" => "chrome",
+            "mozilla firefox" => "firefox",
+            _ => program,
+        };
+        if (!BrowserPolicy.IsBrowserProcess(System.IO.Path.GetFileNameWithoutExtension(program))) return null;
+        var address = match.Groups["address"].Value;
+        return (program, match.Groups["options"].Value + address, address);
+    }
+
+    /// <summary>
+    /// The page a launch opens, or null when it opens an app. "microsoft-edge:" in
+    /// front of an address is how Windows itself asks for a page in Edge.
+    /// </summary>
+    internal static string? WebAddress(string target)
+    {
+        const string edge = "microsoft-edge:";
+        if (BrowserWithAddress(target) is { } page) return page.Address;
+        var address = target.Trim();
+        if (address.StartsWith(edge, StringComparison.OrdinalIgnoreCase)) address = address[edge.Length..].TrimStart('/');
+        return address.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || address.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            ? address
+            : null;
+    }
+
+    // A page opens in a tab of a browser that is already running, so there is no
+    // new window, and the address is not in the title. Looking for either took the
+    // full 8 seconds for every page that was opened.
+    private const int SameTitleAfterMs = 1_500;
+    private const int TitleSettledMs = 400;
+    private const int TitleSettleBudgetMs = 3_000;
+
+    /// <summary>
+    /// The browser window that shows a page just opened: a new one, one whose title
+    /// changed, or after a while the browser in front, as when the same page was open.
+    /// </summary>
+    internal static WindowInfo? PickWebWindow(
+        IReadOnlyList<WindowInfo> browsers, IReadOnlyDictionary<IntPtr, string> titlesBefore, IntPtr foreground, long elapsedMs) =>
+        browsers.FirstOrDefault(window => !titlesBefore.ContainsKey(window.Handle))
+        ?? browsers.FirstOrDefault(window => window.Handle == foreground && titlesBefore[window.Handle] != window.Title)
+        ?? browsers.FirstOrDefault(window => titlesBefore[window.Handle] != window.Title)
+        ?? (elapsedMs >= SameTitleAfterMs ? browsers.FirstOrDefault(window => window.Handle == foreground) : null);
+
+    /// <summary>The browser a launch names, as its process is called, or null when Windows picks one.</summary>
+    internal static string? NamedBrowser(string executable) =>
+        BrowserWithAddress(executable) is { } page ? System.IO.Path.GetFileNameWithoutExtension(page.Program)
+        : executable.Trim().StartsWith("microsoft-edge:", StringComparison.OrdinalIgnoreCase) ? "msedge"
+        : null;
+
+    // After this long a named browser has handed the page to another, as Internet Explorer does to Edge.
+    private const int OtherBrowserAfterMs = 4_000;
+
+    /// <summary>
+    /// The windows the page can be in. A video in Chrome that moved on to its next
+    /// title must not be taken for the page Edge was asked to open.
+    /// </summary>
+    internal static List<WindowInfo> BrowserWindows(IEnumerable<WindowInfo> windows, Func<WindowInfo, string?> processOf, string? named, long elapsedMs) =>
+        windows.Where(window => processOf(window) is { } process && BrowserPolicy.IsBrowserProcess(process)
+            && (named is null || elapsedMs >= OtherBrowserAfterMs || process.Equals(named, StringComparison.OrdinalIgnoreCase))).ToList();
+
+    internal static async Task<AppLaunchResult> FocusWebPageAsync(IReadOnlyDictionary<IntPtr, string> titlesBefore, string? named, int timeoutMs, CancellationToken ct)
+    {
+        var watch = Stopwatch.StartNew();
+        WindowInfo? candidate = null;
+        while (watch.ElapsedMilliseconds < timeoutMs)
+        {
+            ct.ThrowIfCancellationRequested();
+            var browsers = BrowserWindows(ListVisibleWindows(), ProcessNameOf, named, watch.ElapsedMilliseconds);
+            candidate = PickWebWindow(browsers, titlesBefore, NativeInterop.GetForegroundWindow(), watch.ElapsedMilliseconds);
+            if (candidate is not null && FocusWindow(candidate))
+                return new AppLaunchResult(true, true, await WaitForTitleAsync(candidate, ct));
+            await Task.Delay(50, ct);
+        }
+        return new AppLaunchResult(true, false, candidate);
+    }
+
+    // A new tab is first called "Untitled" or by its address. The next step reads
+    // the page, so give it a moment to become the one that was asked for.
+    private static async Task<WindowInfo> WaitForTitleAsync(WindowInfo window, CancellationToken ct)
+    {
+        var watch = Stopwatch.StartNew();
+        var settled = Stopwatch.StartNew();
+        while (watch.ElapsedMilliseconds < TitleSettleBudgetMs)
+        {
+            await Task.Delay(50, ct);
+            var now = ListVisibleWindows().FirstOrDefault(other => other.Handle == window.Handle);
+            if (now is null) break;
+            if (now.Title != window.Title)
+            {
+                window = now;
+                settled.Restart();
+            }
+            if (settled.ElapsedMilliseconds >= TitleSettledMs && !IsLoadingTitle(window.Title)) break;
+        }
+        return window;
+    }
+
+    internal static bool IsLoadingTitle(string title) =>
+        BrowserPolicy.IsBlankTab(title)
+        || title.StartsWith("Untitled", StringComparison.OrdinalIgnoreCase)
+        || title.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+        || (title.Split(' ')[0] is var first && first.Contains('/') && first.Contains('.'));
+
+    private static string? ProcessNameOf(WindowInfo window)
+    {
+        try
+        {
+            using var process = Process.GetProcessById((int)window.Pid);
+            return process.ProcessName;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static bool WindowMatchesLaunchTarget(WindowInfo window, string executable) =>
+        MatchesLaunchTarget(window.Title, () =>
+        {
+            try
+            {
+                using var process = Process.GetProcessById((int)window.Pid);
+                return process.ProcessName;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }, executable);
+
+    /// <summary>True when the window with this title and process is the one this launch asks for.</summary>
+    internal static bool MatchesLaunchTarget(string title, Func<string> processOf, string executable)
     {
         var normalizedTarget = executable.Trim();
         var hint = normalizedTarget.StartsWith("ms-settings:", StringComparison.OrdinalIgnoreCase)
@@ -597,18 +777,9 @@ public static class WindowsAppManager
             _ => new[] { hint },
         };
 
-        string processName = string.Empty;
-        try
-        {
-            using var process = Process.GetProcessById((int)window.Pid);
-            processName = process.ProcessName;
-        }
-        catch
-        {
-        }
-
+        var processName = processOf();
         return aliases.Any(alias =>
-            window.Title.Contains(alias, StringComparison.OrdinalIgnoreCase)
+            title.Contains(alias, StringComparison.OrdinalIgnoreCase)
             || processName.Contains(alias, StringComparison.OrdinalIgnoreCase));
     }
 

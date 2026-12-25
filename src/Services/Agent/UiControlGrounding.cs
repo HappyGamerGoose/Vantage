@@ -27,6 +27,17 @@ internal sealed record UiControl(
 {
     public int CenterX => Left + Width / 2;
     public int CenterY => Top + Height / 2;
+
+    /// <summary>
+    /// Where to click it. A link that wraps onto a second line has the end of one
+    /// line and the start of the next, and the middle of its box is often neither:
+    /// two clicks on "Burj Khalifa" landed on the text between and did nothing. The
+    /// start of the last line is always the link. Taller ones are pictures or cards.
+    /// </summary>
+    public (int X, int Y) ClickPoint(double scale) =>
+        Role == "hyperlink" && Height > 30 * scale && Height <= 80 * scale
+            ? (Left + (int)Math.Min(8 * scale, Width / 2.0), Top + Height - (int)(10 * scale))
+            : (CenterX, CenterY);
 }
 
 internal static class UiControlGrounding
@@ -151,7 +162,7 @@ internal static class UiControlGrounding
                     if (!TargetRoles.Contains(role)) continue;
                     if (controls.Count >= MaxControls && role != TabRole) continue;
                     var name = (element.CachedName ?? string.Empty).Trim();
-                    if (name.Length < ShellDialect.ShortestControlName) continue;
+                    if (!WorthListing(name, role)) continue;
                     // A lone character from an icon font says nothing.
                     if (name.Length == 1 && char.GetUnicodeCategory(name[0]) == System.Globalization.UnicodeCategory.PrivateUse) continue;
                     var rect = element.CachedBoundingRectangle;
@@ -188,7 +199,64 @@ internal static class UiControlGrounding
             Release(root);
             Release(automation);
         }
-        return controls;
+        return WithNamedArrows(controls);
+    }
+
+    // The first nine days of a month in a calendar were left out, so no run could pick one.
+    internal static bool WorthListing(string name, string role) =>
+        name.Length >= ShellDialect.ShortestControlName || (role == "data-item" && name.Length == 1 && char.IsAsciiDigit(name[0]));
+
+    /// <summary>
+    /// The list with the drop-down arrows named after the box each one belongs to.
+    /// All three arrows in a Save dialog are called "Open", and so is the Save
+    /// button while a folder is selected: a run clicked the arrows eight times.
+    /// </summary>
+    internal static List<UiControl> WithNamedArrows(List<UiControl> controls)
+    {
+        const int edge = 2;
+        var boxes = controls.Where(control => control.Role == "combobox").ToList();
+        if (boxes.Count == 0) return controls;
+        return controls.Select(control =>
+        {
+            if (control.Role != "button") return control;
+            var box = boxes.FirstOrDefault(box => control.Left >= box.Left - edge && control.Top >= box.Top - edge
+                && control.Left + control.Width <= box.Left + box.Width + edge && control.Top + control.Height <= box.Top + box.Height + edge);
+            // Another button inside a box, such as one that clears it, keeps its name.
+            var isArrow = box is not null && (control.Name is "Open" or "Close"
+                || controls.Count(other => other.Role == "button" && other.Name == control.Name) > 1);
+            return isArrow ? control with { Name = $"Drop-down arrow of \"{box!.Name}\"" } : control;
+        }).ToList();
+    }
+
+    /// <summary>
+    /// Why text cannot go into this control, or null when it can. An address typed
+    /// at Chrome's "View site information" button clicked the button, opened a small
+    /// box over the page and was reported as typed, which cost a run over a minute.
+    /// </summary>
+    public static string? TypingRefusal(UiControl control, int number, IReadOnlyList<UiControl> controls)
+    {
+        if (control.Role is not ("button" or "checkbox" or "hyperlink" or "radio-button" or "slider" or "tab-item" or "menu-item")) return null;
+        var fields = controls.Select((field, index) => (field, index))
+            .Where(item => item.field is { Role: "edit", Enabled: true, Offscreen: false })
+            .Take(5).Select(item => $"{item.index} \"{OneLine(SecretText.Redact(item.field.Name), 40)}\"").ToList();
+        return $"nothing was clicked or typed: control {number} is \"{OneLine(SecretText.Redact(control.Name), 40)}\" ({control.Role}), which takes no text. " +
+               (fields.Count > 0 ? $"The text boxes listed are {string.Join(", ", fields)}. " : "No text box is listed. ") +
+               "The numbers change from turn to turn, so use the newest FOREGROUND_CONTROLS. If clicking this opens a text box, click it first and type in the next step.";
+    }
+
+    /// <summary>
+    /// What to know about a Save dialog in which a folder is selected. A click only
+    /// selects a folder, Save is then called Open, and the file stays unsaved.
+    /// </summary>
+    public static string? SaveDialogNote(string? title, IReadOnlyList<UiControl> controls)
+    {
+        if (!SavedFileTitle.IsSaveDialog(title)) return null;
+        int Find(string name, string role) => controls.ToList().FindIndex(control => control.Enabled && !control.Offscreen && control.Role == role && control.Name.Trim('&').Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (Find("Save", "button") >= 0 || Find("Open", "button") is not (>= 0 and var open)) return null;
+        var field = Find("File name:", "edit");
+        return $"SAVE_DIALOG: a folder is selected in this window, so its Save button is now \"Open\" (control {open}) and goes into that folder. Nothing is saved yet. " +
+               $"Click control {open} to go into the folder and then Save, or type the file's whole path, such as {ShellDialect.ExamplePath}, into the file name box" +
+               (field >= 0 ? $" (control {field})" : "") + " and click Save.";
     }
     private const int ValuePatternId = 10002;
     private const int EditControlType = 50004;
@@ -450,6 +518,61 @@ internal static class UiControlGrounding
         return !wanted.Any(word => named.Any(name => SameWord(word, name)));
     }
 
+    /// <summary>
+    /// The same, also for names that share a word. A model asked for "Apollo 12" with the
+    /// number of the "Apollo 11" link five times, and got Apollo 11 each time.
+    /// </summary>
+    public static bool DescriptionContradicts(string? description, UiControl control, IReadOnlyList<UiControl> controls)
+    {
+        // A number sent on its own names nothing that could differ.
+        if (string.IsNullOrWhiteSpace(description)) return false;
+        if (DescriptionContradicts(description, control)) return true;
+        var padded = " " + Normalize(description) + " ";
+        var target = padded[..Math.Min(padded.Length, TargetPhraseEnd(padded) + 1)];
+        var name = Normalize(control.Name);
+        if (name.Length == 0 || target.Contains(" " + name + " ", StringComparison.Ordinal)) return false;
+
+        // "Apollo 12" is not "Apollo 11": the same word with another number behind it.
+        var numbered = Numbered(name);
+        var wanted = Numbered(target);
+        if (wanted.Any(pair => numbered.Any(own => own.Word == pair.Word)) && !wanted.Any(numbered.Contains)) return true;
+
+        // One word is enough when it is all that was asked for: "the To button" came five times
+        // with the number of day 10, which set the date to the tenth.
+        var asked = Asked(target);
+        if (asked.Length > 0 && !(name + " ").StartsWith(asked + " ", StringComparison.Ordinal) && NamedExactly(asked, controls) is { } meant && !ReferenceEquals(meant, control)) return true;
+
+        // Another control has exactly the name that was asked for first. "Close the Apollo 12 tab" asks for Close.
+        return Match(description, controls) is { } fitting && !ReferenceEquals(fitting, control)
+            && Normalize(fitting.Name) is var other && other.Contains(' ') && (TargetCore(target) + " ").StartsWith(other + " ", StringComparison.Ordinal);
+    }
+
+    /// <summary>The control a description names, for telling the model which number it should have sent.</summary>
+    public static UiControl? Meant(string description, IReadOnlyList<UiControl> controls)
+    {
+        var padded = " " + Normalize(description) + " ";
+        return Match(description, controls) ?? NamedExactly(Asked(padded[..Math.Min(padded.Length, TargetPhraseEnd(padded) + 1)]), controls);
+    }
+
+    // The list says where each control stands, and models copy that: "the To button @top-left".
+    private static readonly System.Text.RegularExpressions.Regex Place = new(
+        @"\s(?:top|middle|bottom)\s(?:left|center|right)\s*$", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static string Asked(string target)
+    {
+        var phrase = Place.Replace(target, string.Empty).TrimEnd();
+        return TargetCore(phrase.EndsWith(" data item", StringComparison.Ordinal) ? phrase[..^" data item".Length] : phrase).Trim();
+    }
+
+    private static UiControl? NamedExactly(string name, IReadOnlyList<UiControl> controls) =>
+        name.Length == 0 ? null : controls.FirstOrDefault(control => control.Enabled && !control.Offscreen && Normalize(control.Name) == name);
+
+    private static List<(string Word, string Number)> Numbered(string text)
+    {
+        var words = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return words.Zip(words.Skip(1), (word, next) => (Word: word, Number: next))
+            .Where(pair => pair.Number.All(char.IsAsciiDigit) && !pair.Word.All(char.IsAsciiDigit) && !GenericTargetWords.Contains(pair.Word)).ToList();
+    }
+
     // "Download" and "Downloads" are one word to a person.
     private static bool SameWord(string a, string b) =>
         a == b
@@ -561,7 +684,7 @@ internal static class UiControlGrounding
 
     // The caption buttons are the same in every window and close_app covers
     // the one that matters; listing them only costs tokens.
-    private static bool IsWindowChrome(UiControl control)
+    internal static bool IsWindowChrome(UiControl control)
     {
         if (control.Role != "button") return false;
         var name = control.Name;
@@ -725,15 +848,31 @@ internal static class TextOnlyPolicy
             || (name is "drag" && (action.GetInt("start_x") is not null || action.GetString("start_description") is not null));
     }
 
-    /// <summary>The start of the front window's text, white space collapsed.</summary>
-    public static string WindowTextBlock(string text, string windowTitle, bool fromOcr = false)
+    // Text just above the point the view was measured at is on screen too.
+    private const int ShownAboveView = 250;
+
+    private static string Collapse(string text) =>
+        SecretText.Redact(System.Text.RegularExpressions.Regex.Replace(text.Replace('￼', ' '), @"\s+", " ").Trim());
+
+    /// <summary>
+    /// The front window's text, white space collapsed: from its start, or from the
+    /// part on screen once the page is scrolled. It used to be the start whatever
+    /// was on screen, so ten Page Downs changed nothing in it.
+    /// </summary>
+    public static string WindowTextBlock(string text, string windowTitle, bool fromOcr = false, int viewStart = 0)
     {
-        var clean = SecretText.Redact(System.Text.RegularExpressions.Regex.Replace(text.Replace('￼', ' '), @"\s+", " ").Trim());
+        var clean = Collapse(text);
         if (clean.Length < PageTextReader.MinUsableLength) return string.Empty;
-        var shown = clean.Length <= WindowTextChars ? clean : clean[..WindowTextChars] + " …";
-        var more = clean.Length > WindowTextChars
-            ? $" (the first {WindowTextChars} of {clean.Length} characters; use read_text to find anything further on)"
-            : "";
+        var from = viewStart > 0 && viewStart < text.Length ? Math.Max(0, Collapse(text[..viewStart]).Length - ShownAboveView) : 0;
+        // Near the top the start of the page says the same and has its title.
+        if (from <= WindowTextChars / 3 || from >= clean.Length) from = 0;
+        if (from > 0 && clean.IndexOf(' ', from) is var space and > 0) from = space + 1;
+        var to = Math.Min(clean.Length, from + WindowTextChars);
+        var shown = (from > 0 ? "… " : "") + clean[from..to] + (to < clean.Length ? " …" : "");
+        var more = clean.Length <= WindowTextChars ? ""
+            : from == 0
+                ? $" (the first {WindowTextChars} of {clean.Length} characters; use read_text to find anything further on, without scrolling)"
+                : $" (the part now on screen, from character {from} of {clean.Length}; read_text searches all of it without scrolling)";
         var source = fromOcr ? ", read by OCR from the window's pixels, so a character may be misread" : "";
         return $"WINDOW_TEXT of \"{OneLineTitle(windowTitle)}\"{source}{more}:\n{shown}";
     }
@@ -793,8 +932,8 @@ internal static class FastPathPolicy
 
             case "type_text" or "type_window_text" or "set_value"
                 or "key" or "press_key" or "press_window_key" or "click_element"
-                or "launch_app" or "focus_app" or "resize_app" or "close_app"
-                or ShellDialect.Action or "done" or "wait" or "vantage_set_clipboard":
+                or "launch_app" or "focus_app" or "resize_app" or "close_app" or "read_text"
+                or ShellDialect.Action or "done" or "wait" or "vantage_set_clipboard" or ActionRecipes.DaysBetween:
                 return true;
 
             default:

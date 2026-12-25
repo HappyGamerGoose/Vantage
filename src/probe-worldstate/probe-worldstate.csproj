@@ -57,10 +57,24 @@
     <Compile Include="..\Services\Agent\ScreenshotDiff.cs" Link="ScreenshotDiff.cs" />
     <Compile Include="..\Services\Agent\LlmHedging.cs" Link="LlmHedging.cs" />
     <Compile Include="..\Services\Agent\FactLedger.cs" Link="FactLedger.cs" />
+    <Compile Include="..\Services\Agent\ActionRecipes.cs" Link="ActionRecipes.cs" />
+    <Compile Include="..\Services\Agent\FinalCheck.cs" Link="FinalCheck.cs" />
+    <Compile Include="..\Services\Agent\SumTyper.cs" Link="SumTyper.cs" />
+    <Compile Include="..\Services\Agent\DaySpan.cs" Link="DaySpan.cs" />
+    <Compile Include="..\Services\Agent\PagesRead.cs" Link="PagesRead.cs" />
+    <Compile Include="..\Services\Agent\PageTimes.cs" Link="PageTimes.cs" />
+    <Compile Include="..\Services\Agent\OpenAgain.cs" Link="OpenAgain.cs" />
+    <Compile Include="..\Services\Agent\ReplyLines.cs" Link="ReplyLines.cs" />
+    <Compile Include="..\Services\Agent\RowCheck.cs" Link="RowCheck.cs" />
+    <Compile Include="..\Services\Agent\ShellPanels.cs" Link="ShellPanels.cs" />
+    <Compile Include="..\Services\Agent\OwnerText.cs" Link="OwnerText.cs" />
     <Compile Include="..\Services\Agent\Chord.cs" Link="Chord.cs" />
     <Compile Include="..\Services\Agent\RepeatGuard.cs" Link="RepeatGuard.cs" />
     <Compile Include="..\Services\Agent\ProgressGuard.cs" Link="ProgressGuard.cs" />
     <Compile Include="..\Services\Agent\MissingApps.cs" Link="MissingApps.cs" />
+    <Compile Include="..\Services\Agent\MissingPages.cs" Link="MissingPages.cs" />
+    <Compile Include="..\Services\Agent\LastReport.cs" Link="LastReport.cs" />
+    <Compile Include="..\Services\Agent\SavedFileCheck.cs" Link="SavedFileCheck.cs" />
     <Compile Include="..\Services\Agent\PageFigures.cs" Link="PageFigures.cs" />
     <Compile Include="..\Services\Agent\PageTextReader.cs" Link="PageTextReader.cs" />
     <Compile Include="..\Common\NativeInterop.cs" Link="NativeInterop.cs" />

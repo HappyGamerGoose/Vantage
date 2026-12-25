@@ -469,7 +469,7 @@ internal sealed class ComputerUseSession
 
         if (observation is null)
         {
-            error = "no live observation; call get_window_state and use its returned observation_id exactly once";
+            error = "no live observation; call get_window_state and use its returned observation_id exactly once. For a shortcut in the window in front, press_key with `combo` needs neither";
             return false;
         }
         if (!string.Equals(observation.Id, observationId?.Trim(), StringComparison.Ordinal)

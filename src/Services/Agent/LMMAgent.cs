@@ -24,6 +24,8 @@ public sealed class LmmAgent
     public string SystemPrompt { get; private set; } = "You are a helpful assistant.";
     public List<JsonObject> Messages { get; private set; } = new();
     public bool UseThinking { get; set; }
+    /// <summary>Set to let the model think before its next reply, where Vantage has turned that off.</summary>
+    public bool ThinkOnNextReply { get; set; }
     public LMMEngine Engine => _engine;
     public PersistentTaskContext? TaskContext { get; set; }
     public string? ActiveTaskGoal { get; set; }
@@ -211,7 +213,8 @@ public sealed class LmmAgent
             Messages = snapshot,
             MaxTokens = maxTokens,
             Temperature = temperature,
-            UseThinking = UseThinking
+            UseThinking = UseThinking,
+            AllowThinking = ThinkOnNextReply,
         };
         var latencyKey = $"{_engine.BaseUrl}|{_engine.Model}";
         var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -231,6 +234,7 @@ public sealed class LmmAgent
                         MaxTokens = req.MaxTokens,
                         Temperature = req.Temperature,
                         UseThinking = req.UseThinking,
+                        AllowThinking = req.AllowThinking,
                     };
                     return _engine.GenerateAsync(copy, token);
                 },
@@ -245,6 +249,7 @@ public sealed class LmmAgent
             LastOutputTokens = response.OutputTokens;
             LastReplyCutOff = response.CutOff;
             LastReplyThinkingTokens = response.ThinkingTokens;
+            ThinkOnNextReply = false;
             return response;
         }
         catch (LlmRateLimitException)

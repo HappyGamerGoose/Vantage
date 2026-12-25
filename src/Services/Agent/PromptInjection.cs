@@ -12,6 +12,41 @@ namespace Vantage.Services.Agent;
 /// Text on screen, in a page, file or command output that addresses the AI
 /// with orders. It is not from the user, so it is never followed.
 /// </summary>
+/// <summary>
+/// The window that was in front when the task was given. One run began over a chat with
+/// another AI, whose text read like orders. Nothing had been done in that window and
+/// nothing needed it, but the run was marked as steered, and four commands were refused.
+/// Such text is now left out instead, so that it can steer nobody. A run that does
+/// something in the window, or reads it, gets its text with the warning as before.
+/// </summary>
+internal static class WindowAtStart
+{
+    private static readonly HashSet<string> LeavesItAlone = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "launch_app", "focus_app", "activate_window", "wait", "wait_for_app", "list_apps", "list_processes", "list_windows", "frontmost_app",
+        "displays", "cursor_position", "screenshot", "done", "fail", ShellDialect.Action, "vantage_get_clipboard", "vantage_set_clipboard",
+    };
+    private static readonly HashSet<string> BringsAnother = new(StringComparer.OrdinalIgnoreCase) { "launch_app", "focus_app", "activate_window" };
+
+    /// <summary>Whether the action does something in the window in front, before it brings another one there.</summary>
+    public static bool IsUsedBy(AgentAction action)
+    {
+        var steps = action.Action.Trim().Equals("batch", StringComparison.OrdinalIgnoreCase) ? action.GetActionList("steps") : new List<AgentAction> { action };
+        foreach (var step in steps.Select(step => step.Action.Trim()))
+        {
+            if (BringsAnother.Contains(step)) return false;
+            if (!LeavesItAlone.Contains(step)) return true;
+        }
+        return false;
+    }
+
+    public static bool HasOrders(string? text, IEnumerable<UiControl> controls) =>
+        PromptInjection.Find(text) is not null || PromptInjection.Find(string.Join("\n", controls.Select(control => control.Name))) is not null;
+
+    public static string LeftOut(string? title) =>
+        $"WINDOW_TEXT of \"{title}\" is left out: that window was open before the task and its text speaks to an AI. Open what the task needs. Only if the task is about this window, read it with read_text.";
+}
+
 internal static class PromptInjection
 {
     private static readonly Regex Orders = new(

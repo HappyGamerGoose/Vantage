@@ -91,6 +91,32 @@ public static class ContextWindowCompactor
         return folded;
     }
 
+    /// <summary>
+    /// Takes out the turns whose reply is word for word the newest one, and the
+    /// newest too unless <paramref name="keepNewest"/>. A model that sees itself
+    /// say the same thing five times says it a sixth: one listed the five
+    /// buildings it was looking for and still wrote "I need to scroll down more".
+    /// </summary>
+    public static int DropRepeatedReplies(List<JsonObject> messages, bool keepNewest)
+    {
+        static string Said(JsonObject message) =>
+            string.Join(' ', ExtractText(message).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        var newest = messages.FindLastIndex(IsAssistant);
+        if (newest < 0) return 0;
+        var reply = Said(messages[newest]);
+        if (reply.Length == 0) return 0;
+        var dropped = 0;
+        for (var index = newest; index >= 0; index--)
+        {
+            if ((index == newest && keepNewest) || !IsAssistant(messages[index]) || Said(messages[index]) != reply) continue;
+            messages.RemoveAt(index);
+            // The observation it answered goes too, so user and assistant still alternate.
+            if (index > 0 && IsUser(messages[index - 1])) messages.RemoveAt(--index);
+            dropped++;
+        }
+        return dropped;
+    }
+
     private static string FoldObservation(string text)
     {
         var folded = new StringBuilder(FoldedObservationMarker);
