@@ -20,7 +20,7 @@ public sealed partial class MainWindow
         try
         {
             var version = typeof(App).Assembly.GetName().Version
-                ?? new Version(1, 9, 0);
+                ?? new Version(2, 0, 0);
             AboutVersionText.Text = $"Vantage {version.Major}.{version.Minor}.{version.Build}";
         }
         catch
