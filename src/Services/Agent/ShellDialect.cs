@@ -70,6 +70,18 @@ internal static class ShellDialect
     /// <summary>What starts a command's result line and its output note.</summary>
     public const string ResultPrefix = "pwsh";
 
+    /// <summary>What it means that a command printed nothing, or null when it was not meant to print.</summary>
+    public static string? NothingPrinted(string command)
+    {
+        var plain = QuotedText.Replace(command, "\"\"");
+        if (!Lists.IsMatch(plain) || WritesFile.IsMatch(plain) || Silent.IsMatch(plain)) return null;
+        return Narrowed.IsMatch(plain) ? "it printed nothing, so nothing there matches" : "it printed nothing, so that folder is empty";
+    }
+
+    private static readonly Regex Lists = new(@"(?:^|[\r\n;|{(])\s*(?:Get-ChildItem|gci|dir|ls)(?![\w-])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex Silent = new(@"\b(?:Out-Null|Remove-Item|Move-Item|Copy-Item|Rename-Item|ForEach-Object|SilentlyContinue)\b|=\s*\(?\s*(?:Get-ChildItem|gci|dir|ls)(?![\w-])|\$null\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex Narrowed = new(@"\s-(?:Filter|Include|Exclude|File|Directory)\b|\bWhere(?:-Object)?\b|\|\s*\?|[*?]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     /// <summary>What opens the text editor.</summary>
     public const string TextEditorCommand = "notepad";
 

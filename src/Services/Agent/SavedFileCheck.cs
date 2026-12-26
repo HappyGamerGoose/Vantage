@@ -181,8 +181,6 @@ internal static class SavedFileCheck
 
     private const string Most = "highest|largest|biggest|greatest|most";
     private const string Least = "lowest|smallest|least|fewest";
-    private static readonly Regex AskedOrder = new(
-        $@"\bfrom\s+(?:the\s+)?(?:(?<down>{Most})|{Least})\s+(?<what>[\p{{L}}\d][\p{{L}}\d /%-]{{0,40}}?)\s+to\s+(?:the\s+)?(?:{Most}|{Least})\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex AnyFile = new(@"(?<![\w/\\.])[\w\-]+\.(?:csv|tsv|txt|md)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     /// <summary>
@@ -197,24 +195,24 @@ internal static class SavedFileCheck
 
     private static (string Wrong, string Sorted)? Misordered(string? text, string fileName, string? goal)
     {
-        if (StepAbout(goal, fileName, AskedOrder) is not { } step) return null;
-        var asked = AskedOrder.Match(step);
+        if (StepAbout(goal, fileName, RowOrder.IsAsked) is not { } step) return null;
         var lines = LineBreaks.Split(text ?? string.Empty).Select(line => line.Trim()).Where(line => line.Length > 0).ToList();
         foreach (var separator in Separators)
         {
             var rows = LongestTable(lines, separator);
             if (rows.Count < 3) continue;
-            var column = Array.FindIndex(rows[0], name => name.Equals(asked.Groups["what"].Value.Trim(), StringComparison.OrdinalIgnoreCase));
-            if (column < 0) return null;
             var data = rows.Skip(1).ToList();
-            var numbers = data.Select(row => Number(row[column])).ToList();
-            if (numbers.Any(number => number is null)) return null;
-            var down = asked.Groups["down"].Success;
+            if (RowOrder.Asked(step, rows[0], data) is not var (column, down, words)) return null;
+            var numbers = RowOrder.Values(data, column)!;
             var at = Enumerable.Range(1, data.Count - 1).FirstOrDefault(row => down ? numbers[row] > numbers[row - 1] : numbers[row] < numbers[row - 1]);
             if (at == 0) return null;
             var first = lines.FindIndex(line => Cells(line, separator).SequenceEqual(rows[0])) + 1;
-            var sorted = Enumerable.Range(0, data.Count).OrderBy(row => down ? -numbers[row] : numbers[row]).Select(row => lines[first + row]);
-            return ($"WRONG ORDER: the task wants the rows {asked.Value.Trim()}, but {data[at][column]} ({data[at][0]}) stands below {data[at - 1][column]} ({data[at - 1][0]}); {Ends(data, column, numbers)}.",
+            var numbered = RowOrder.Counter.IsMatch(rows[0][0]) && data.Select(row => row[0]).SequenceEqual(Enumerable.Range(1, data.Count).Select(place => $"{place}"));
+            var sorted = Enumerable.Range(0, data.Count).OrderBy(row => down ? -numbers[row] : numbers[row])
+                // The first cell says the place, which goes with the row's new place and not with the row.
+                .Select((row, place) => numbered ? $"{place + 1}{lines[first + row][lines[first + row].IndexOf(separator)..]}" : lines[first + row]);
+            var ends = data.All(row => Number(row[column]) is not null) ? $"; {Ends(data, column, numbers.Select(number => (double?)number).ToList())}" : "";
+            return ($"WRONG ORDER: the task wants the rows {words}, but {data[at][column]} ({RowOrder.Label(data[at])}) stands below {data[at - 1][column]} ({RowOrder.Label(data[at - 1])}){ends}.",
                 string.Join("\n", lines.Take(first).Concat(sorted).Concat(lines.Skip(first + data.Count))));
         }
         return null;
@@ -228,7 +226,8 @@ internal static class SavedFileCheck
     /// a table of six rows: the first had dates without quotes, and the next two, word for word
     /// the same, the wrong order.
     /// </summary>
-    public static string? BeforeWriting(string? text, string fileName, string? goal, IReadOnlyList<OutputFile> files, PageTimes? times = null)
+    /// <param name="offer">False when the text holds a value nothing confirms, so that it is not handed over as right.</param>
+    public static string? BeforeWriting(string? text, string fileName, string? goal, IReadOnlyList<OutputFile> files, PageTimes? times = null, bool offer = true)
     {
         var misfit = MisfitRows(text, fileName);
         var quoted = misfit is null ? null : WithQuotes(text!);
@@ -238,7 +237,7 @@ internal static class SavedFileCheck
         if (misfit is null && wrong.Count == 0) return null;
         var sorted = InOrder(quoted ?? text, fileName, goal);
         // With another mistake left in it, the text must not look finished.
-        var ready = wrong.Count == (sorted is null ? 0 : 1) ? sorted ?? quoted : null;
+        var ready = offer && wrong.Count == (sorted is null ? 0 : 1) ? sorted ?? quoted : null;
         return string.Join(" ", (misfit is null ? Array.Empty<string>() : new[] { $"WRONG CELLS: {misfit}" }).Concat(wrong)) + Ready(ready);
     }
 
@@ -265,10 +264,12 @@ internal static class SavedFileCheck
     /// The first sentence of the task about this file that asks for something, or null. A
     /// sentence about two files does not say which one it means.
     /// </summary>
-    internal static string? StepAbout(string? goal, string fileName, Regex asks) =>
+    internal static string? StepAbout(string? goal, string fileName, Regex asks) => StepAbout(goal, fileName, asks.IsMatch);
+
+    private static string? StepAbout(string? goal, string fileName, Func<string, bool> asks) =>
         LineBreaks.Split(goal ?? string.Empty).SelectMany(line => SentenceEnd.Split(line))
             .Where(step => FilesNamed(step) is { Count: 1 } files && files[0].Equals(fileName, StringComparison.OrdinalIgnoreCase))
-            .FirstOrDefault(step => asks.IsMatch(step));
+            .FirstOrDefault(asks);
 
     internal static List<string> FilesNamed(string? goal) =>
         AnyFile.Matches(goal ?? string.Empty).Select(file => file.Value).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
@@ -288,7 +289,7 @@ internal static class SavedFileCheck
 
     /// <summary>Everything the computer can tell is wrong with a file's text by itself. Each begins with what it is, in capitals.</summary>
     internal static List<string> WrongResults(string? text, string fileName, string? goal, IReadOnlyList<OutputFile> files, PageTimes? times = null) =>
-        new[] { times?.WrongTime(text), RowCheck.OddRow(text), WrongOrder(text, fileName, goal), WrongExtreme(text, fileName, goal, files), RowCheck.WrongAverage(text, fileName, goal, files) }
+        new[] { times?.WrongTime(text), RowCheck.OddRow(text), WrongOrder(text, fileName, goal), RowOrder.WrongPlace(text, fileName, files), WrongExtreme(text, fileName, goal, files), RowCheck.WrongAverage(text, fileName, goal, files) }
             .Where(wrong => wrong is not null).Select(wrong => wrong!).ToList();
 
     private static readonly Regex AskedExtreme = new(
@@ -297,7 +298,7 @@ internal static class SavedFileCheck
     private static readonly Regex SaysLeast = new($@"\b(?:{Least})\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     /// <summary>Whether a part of the task asks for an order or for the highest or lowest one.</summary>
-    internal static bool AsksForOrder(string part) => AskedExtreme.IsMatch(part) || AskedOrder.IsMatch(part);
+    internal static bool AsksForOrder(string part) => AskedExtreme.IsMatch(part) || RowOrder.IsAsked(part);
 
     private sealed record Extreme(string Asked, bool Most, List<string> Rows, string Value);
 

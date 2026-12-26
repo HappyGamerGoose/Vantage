@@ -160,6 +160,7 @@ public sealed partial class MainWindow
             return;
         }
 
+        _ = NameChatAsync(conversation, activeProvider);
 
         if (!allowDesktopControl)
         {
@@ -256,6 +257,7 @@ public sealed partial class MainWindow
             // a run that failed before it could report its end.
             RunSnapshot.End(snapshotRun);
             RestoreComposerFocus();
+            _ = NameChatAsync(conversation, activeProvider);
         }
     }
 
@@ -296,7 +298,8 @@ public sealed partial class MainWindow
                 .Where(m => !ReferenceEquals(m, assistantMessage)
                     && !string.IsNullOrWhiteSpace(TextOfTurn(m)))
                 .ToList();
-            agent.ActiveTaskGoal = conversation.Title;
+            // Not the chat's name: two words are no goal to go by.
+            agent.ActiveTaskGoal = history.LastOrDefault(m => m.Role.Equals("user", StringComparison.OrdinalIgnoreCase))?.Text ?? conversation.Title;
             foreach (var message in history)
             {
                 token.ThrowIfCancellationRequested();
@@ -339,6 +342,7 @@ public sealed partial class MainWindow
             RefreshSearchAndConversations();
             await PersistAsync();
             RestoreComposerFocus();
+            _ = NameChatAsync(conversation, activeProvider);
         }
     }
 

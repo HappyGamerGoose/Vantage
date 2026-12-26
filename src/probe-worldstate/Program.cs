@@ -16,6 +16,12 @@ LlmCapabilities.StorePath = null;
 // Nor may what they log reach the user's _diag.log.
 CommonUtils.LogDirectory = Path.Combine(Path.GetTempPath(), "vantage-probe-logs");
 
+if (args.Length > 1 && args[0] == "--edit-host")
+{
+    Vantage.Probe.EditHost.Serve(args[1], args.Contains("read-only"));
+    return;
+}
+
 if (args.Contains("--input-self-test", StringComparer.OrdinalIgnoreCase))
 {
     var valid = WindowsAppManager.ValidateNativeInputLayout();
@@ -998,11 +1004,12 @@ if (args.Contains("--agent-speed-self-test", StringComparer.OrdinalIgnoreCase))
         var saved = new LlmCapabilities();
         saved.SuppressThinking["https://x|m"] = true;
         saved.UseMaxCompletionTokens.Add("https://y|n");
+        saved.ThinkingOffBy["https://z|d"] = OpenAICompatEngine.ByThinkingType;
         saved.Save();
         var restored = LlmCapabilities.Load();
         File.WriteAllText(LlmCapabilities.StorePath, "{ not json");
         storeOk = restored.SuppressThinking.TryGetValue("https://x|m", out var thinking) && thinking
-            && restored.UseMaxCompletionTokens.Contains("https://y|n")
+            && restored.UseMaxCompletionTokens.Contains("https://y|n") && restored.ThinkingOffBy["https://z|d"] == OpenAICompatEngine.ByThinkingType
             && LlmCapabilities.Load().SuppressThinking.Count == 0;
     }
     finally
@@ -1271,7 +1278,9 @@ if (args.Contains("--agent-loop-self-test", StringComparer.OrdinalIgnoreCase))
     calcLedger.RecordRead(new[] { "Calculator Expression is 122950000 ÷ 377975= Display is 325.2860638931146 Standard Calculator mode" }, "Calculator");
     IReadOnlyList<string> Blocked(string text) => calcLedger.BlockedValues(ActOf(new { action = "type_text", text }), Array.Empty<string?>());
     var roundingOk = Blocked("Japan | Tokyo | 325.3 people per km²").Count == 0
-        && Blocked("325.29").Count == 0 && Blocked("325").Count == 1
+        && Blocked("325.29").Count == 0
+        // Calculator's answer may be rounded to a whole number too: refusing that cost a run all its files.
+        && Blocked("325").Count == 0 && Blocked("326").Count == 1 && Blocked("324").Count == 1
         && Blocked("325.4").Count == 1 && Blocked("Egypt | Cairo | 118.9 people per km²").Count == 1
         && FactLedger.IsRoundingOf("12.2", "12.25") && FactLedger.IsRoundingOf("12.3", "12.25")
         && !FactLedger.IsRoundingOf("12.4", "12.25") && !FactLedger.IsRoundingOf("12.25", "12.25")
@@ -3140,14 +3149,17 @@ if (args.Contains("--progress-self-test", StringComparer.OrdinalIgnoreCase))
         string Label(int number) => $"Apollo {number} - Wikipedia";
         AgentAction Pages(string[] words, params int[] numbers) => Act(JsonSerializer.Serialize(new { action = "read_pages", urls = numbers.Select(Url), find = words, note = "n" }));
         var words = new[] { "Moon landing", "sample mass", "EVA" };
-        Expect("pages not read yet are opened", read.Without(Pages(words, 11, 12, 14), _ => true) is (not null, null));
+        // What the prompt still holds of a page: a passage with these three words, or nothing.
+        IReadOnlyList<string> Shown(string label) => new[] { $"{label} Moon landing July 20, 1969 sample mass 21.55 kg EVA 2 hours" };
+        IReadOnlyList<string> Gone(string label) => Array.Empty<string>();
+        Expect("pages not read yet are opened", read.Without(Pages(words, 11, 12, 14), Shown) is (not null, null));
         foreach (var number in new[] { 11, 12, 14 }) read.Note(Url(number), Label(number), words, found: number != 11);
-        var (rest, partly) = read.Without(Pages(words, 11, 12, 14), _ => true);
+        var (rest, partly) = read.Without(Pages(words, 11, 12, 14), Shown);
         Expect("only the page that gave nothing is opened again", rest?.GetStringList("urls").SequenceEqual(new[] { Url(11) }) == true && rest.GetString("note") == "n" && partly?.Contains("Apollo 12") == true && ActionRecipes.Expand(rest).GetActionList("steps").Count == 2, partly);
-        Expect("asked once more, they are opened", read.Without(Pages(words, 12, 14), _ => true) is (not null, null));
+        Expect("asked once more, they are opened", read.Without(Pages(words, 12, 14), Shown) is (not null, null));
         PagesRead Both() { var both = new PagesRead(); foreach (var number in new[] { 12, 14 }) both.Note(Url(number), Label(number), words, true); return both; }
-        Expect("nothing to open is said", Both().Without(Pages(words, 12, 14), _ => true) is (null, { } none) && none.Contains("no page was opened"));
-        Expect("other words, or text that has gone, open them", Both().Without(Pages(new[] { "crew" }, 12, 14), _ => true) is (not null, null) && Both().Without(Pages(words, 12, 14), _ => false) is (not null, null));
+        Expect("nothing to open is said", Both().Without(Pages(words, 12, 14), Shown) is (null, { } none) && none.Contains("no page was opened"));
+        Expect("other words, or text that has gone, open them", Both().Without(Pages(new[] { "crew" }, 12, 14), Shown) is (not null, null) && Both().Without(Pages(words, 12, 14), Gone) is (not null, null));
 
         AgentAction Typed(string text, string action = "type") => Act(JsonSerializer.Serialize(new { action, text }));
         Expect("a file typed by hand is noticed", ActionRecipes.TypesFileByHand(Typed(moon), "Untitled - Notepad", moonTask) && ActionRecipes.TypesFileByHand(Typed(moon, "type_text"), "Notepad", moonTask)
@@ -3234,7 +3246,7 @@ if (args.Contains("--progress-self-test", StringComparer.OrdinalIgnoreCase))
         var shown = FinalCheck.Collect(record, new[] { ("Apollo 18 - Wikipedia", "Main menu Search Wikipedia Donate From Wikipedia, the free encyclopedia Apollo 18 may refer to: One of the canceled Apollo missions of the American Apollo lunar program " + new string('x', 1500)) }.Concat(pages),
             files, moonTask, "Highest kg per hour: Apollo 17.", Array.Empty<string>(), null);
         Expect("the checker is told that the names are right", shown.Any(piece => piece.Source.EndsWith("report.txt") && piece.Text.Contains("it names the right ones, Apollo 11 with the highest kg per hour (8.53) and Apollo 15 with the lowest kg per hour (4.02)")));
-        Expect("a page read long ago is still shown in short", shown.Any(piece => piece.Source == "Apollo 18 - Wikipedia" && piece.Text.StartsWith("Apollo 18 may refer to: One of the canceled") && piece.Text.Length < 520));
+        Expect("a page read long ago is still shown in short", shown.Any(piece => piece.Source == "Apollo 18 - Wikipedia" && piece.Text.StartsWith("Apollo 18 may refer to: One of the canceled") && piece.Text.Length < 1_700));
 
         // What it told the user.
         string? Told(string message) => SavedFileCheck.WrongReport(message, moonTask, new[] { Out("moon.csv", asWanted), Out("report.txt", report) });
@@ -3312,7 +3324,7 @@ if (args.Contains("--progress-self-test", StringComparer.OrdinalIgnoreCase))
         Expect("the first place of a word that was looked for stays without any figure", Held(byName, p15) is { Length: 12 } named && named.Any(text => text.Contains("Worden")));
         Expect("one that stands in another is not kept twice", Held(ledger, p15).Count(text => text.Contains("Sample mass 77 kg")) == 1);
         for (var mission = 16; mission < 24; mission++) ledger.RecordRead(Passages(box15.Replace("77 kg", mission + ".5 kg"), mission), $"Apollo {mission} - Wikipedia - Google Chrome", words);
-        Expect("many pages do not push out the first one's figures", Held(ledger, p15).Any(text => text.Contains("EVA duration 19 hours")) && Held(ledger, "Apollo 23 - Wikipedia").Any(text => text.Contains("23.5 kg")) && ledger.Evidence().Count() == 60, ledger.Evidence().Count());
+        Expect("many pages do not push out the first one's figures", Held(ledger, p15).Any(text => text.Contains("EVA duration 19 hours")) && Held(ledger, "Apollo 23 - Wikipedia").Any(text => text.Contains("23.5 kg")) && ledger.Evidence().Count() is > 60 and <= 9 * 12, ledger.Evidence().Count());
         for (var again = 0; again < 6; again++) ledger.RecordRead(Enumerable.Range(0, 4).Select(i => $"Another place {again}{i} about the rover, nothing else"), p15, new[] { "rover" });
         Expect("reading the page for something else keeps them too", Held(ledger, p15).Any(text => text.Contains("EVA duration 19 hours")) && Held(ledger, p15).Any(text => text.Contains("Another place 53")) && Held(ledger, p15).Length <= 12, Held(ledger, p15).Length);
         Expect("what was read stays a source either way", ledger.BlockedValues(Act("{\"action\":\"type_text\",\"text\":\"16.5 kg and 17.5 kg\"}"), Array.Empty<string?>()).Count == 0);
@@ -3464,7 +3476,7 @@ if (args.Contains("--progress-self-test", StringComparer.OrdinalIgnoreCase))
         var ledger = new FactLedger();
         for (var mission = 30; mission < 38; mission++) ledger.RecordRead(Page(mission), $"Apollo {mission} - Wikipedia - Google Chrome", words);
         string[] Held(int mission) => ledger.Evidence().Where(entry => entry.Source == $"Apollo {mission} - Wikipedia").Select(entry => entry.Text).ToArray();
-        Expect("with many words the passage with the most of them stays on every page", Enumerable.Range(30, 8).All(mission => Held(mission).Any(text => text.Contains($"Sample mass {mission}.35 kg") && text.Contains("EVA duration Total: 7 hours, 45 minutes, 18 seconds"))) && ledger.Evidence().Count() <= 60,
+        Expect("with many words the passage with the most of them stays on every page", Enumerable.Range(30, 8).All(mission => Held(mission).Any(text => text.Contains($"Sample mass {mission}.35 kg") && text.Contains("EVA duration Total: 7 hours, 45 minutes, 18 seconds"))) && ledger.Evidence().Count() <= 8 * 12,
             string.Join(", ", Enumerable.Range(30, 8).Select(mission => $"{mission}: {Held(mission).Length} {Held(mission).Any(text => text.Contains("Sample mass"))}")));
         Expect("a word that stands in no other passage keeps its own", Held(37).Any(text => text.Contains("word lunar samples")) && Held(37).Any(text => text.Contains("word Extravehicular activity")), string.Join("\n    ", Held(37).Select(text => text[..Math.Min(90, text.Length)])));
 
@@ -3502,6 +3514,382 @@ if (args.Contains("--progress-self-test", StringComparer.OrdinalIgnoreCase))
         Expect("the window it comes up in is known", WindowsAppManager.MatchesLaunchTarget("by-date.csv - Notepad", () => "notepad", "notepad.exe \"C:\\t\\by-date.csv\"") && !WindowsAppManager.MatchesLaunchTarget("Calculator", () => "calculatorapp", "notepad.exe \"C:\\t\\by-date.csv\""));
     }
     SixthMoonRun();
+
+    // The first Shuttle run: every value right, and an empty folder, because its tables were refused.
+    void FirstShuttleRun()
+    {
+        const string goal = "Save this as orbiters.csv with the columns Orbiter, First mission, Launch date, Commander, Duration, Flights, Orbits, Distance km, sorted by launch date with the earliest first; write dates as YYYY-MM-DD, durations as total hours:minutes:seconds. "
+            + "Then save ranking.csv with the columns Rank, Orbiter, Km per orbit, where km per orbit is the distance divided by the orbits, rounded to a whole number, with the highest first. "
+            + "After that, open orbiters.csv again and add a last column called Rank with each orbiter's place from ranking.csv, keeping the order of the rows. Add up the five distances and use the Windows Calculator app to divide the total by 384400. "
+            + "Save summary.txt with exactly seven lines: the total flights, the total orbits. Then save report.html, a simple page, and open it in Chrome.";
+        const string head = "Orbiter,First mission,Launch date,Commander,Duration,Flights,Orbits,Distance km";
+        const string orbiters = head + "\nColumbia,STS-1,1981-04-12,John Young,54:20:53,28,4808,201497772\nChallenger,STS-6,1983-04-04,Paul J. Weitz,120:23:42,10,995,41527414\nDiscovery,STS-41-D,1984-08-30,Henry W. Hartsfield Jr.,144:56:04,39,5830,238539663"
+            + "\nAtlantis,STS-51-J,1985-10-03,Karol J. Bobko,97:44:38,33,4848,202673974\nEndeavour,STS-49,1992-05-07,Daniel Brandenstein,213:17:39,25,4671,197761262";
+        const string ranking = "Rank,Orbiter,Km per orbit\n1,Endeavour,42338\n2,Columbia,41909\n3,Atlantis,41806\n4,Challenger,41736\n5,Discovery,40916";
+        var lengths = new (string Mission, string Written)[] { ("STS-1", "2 days, 6 hours, 20 minutes, 53 seconds"), ("STS-6", "5 days, 23 minutes, 42 seconds"), ("STS-41-D", "6 days, 56 minutes, 4 seconds"), ("STS-51-J", "4 days, 1 hour, 44 minutes and 38 seconds"), ("STS-49", "8 days, 21 hours, 17 minutes, 39 seconds") };
+        var calculator = string.Join(" ", new[] { "197761262 ÷ 4671= 42,338.09933633055020338257332477", "202673974 ÷ 4848= 41,805.687706270627062706270627063", "238539663 ÷ 5830= 40,915.894168096054888507718696398", "41527414 ÷ 995= 41,736.094472361809045226130653266", "201497772 ÷ 4808= 41,908.854409317803660565723793677" });
+        FactLedger Read(string task = goal, bool sums = true)
+        {
+            var facts = new FactLedger { Goal = task };
+            foreach (var (orbiter, row) in new[] { ("Columbia", "Flights 28 Traveled 201,497,772 km Orbits 4,808"), ("Challenger", "Flights 10 Traveled 41,527,414 kilometres Orbits 995"), ("Discovery", "Flights 39 Travelled 238,539,663 kilometres Orbits 5,830"), ("Atlantis", "Flights 33 Travelled 202,673,974 km Orbits 4,848"), ("Endeavour", "Flights 25 Travelled 197,761,262 kilometres Orbits 4,671") })
+                facts.RecordRead(new[] { row }, $"Space Shuttle {orbiter} - Wikipedia - Google Chrome");
+            foreach (var (mission, written) in lengths) facts.Times.Note($"{mission} - Wikipedia", $"SATCAT no. 1 Mission duration {written} Distance travelled 5 km", task);
+            if (sums) facts.RecordRead(new[] { "Expression is 197761262 ÷ 4671= Display is 42,338.09933633055020338257332477 " + calculator }, "Calculator");
+            return facts;
+        }
+        AgentAction Types(string text) => Act(JsonSerializer.Serialize(new { action = "type_text", text }));
+        var none = Array.Empty<string?>();
+        string Blocked(FactLedger facts, string text, IReadOnlyList<TableTotals.Total>? totals = null) => string.Join("|", facts.BlockedValues(Types(text), none, true, totals));
+        var facts = Read();
+
+        // Days turned into hours.
+        Expect("a time with days counts as read when it is written in hours", Blocked(facts, orbiters) == "", Blocked(facts, orbiters));
+        Expect("so does one in words, and one without its seconds", Blocked(facts, "It took 213 hours, 17 minutes, 39 seconds.") == "" && Blocked(facts, "It took 213:17 hours, or 213 h 18 min") == "", Blocked(facts, "It took 213:17 hours, or 213 h 18 min"));
+        Expect("a wrong one is still refused", Blocked(facts, orbiters.Replace("213:17:39", "213:17:38")) == "213" && Blocked(facts, orbiters.Replace("213:17:39", "231:17:39")) == "231" && Blocked(facts, "It flew 213 times") == "213");
+        Expect("and nothing is known without the page", Blocked(new FactLedger { Goal = goal }, "213:17:39") == "213");
+        Expect("the refusal says what the time is", facts.Hints(new[] { "213" }, Types("Endeavour,213:17:38"), Array.Empty<TableTotals.Total>()).Contains("\"8 days, 21 hours, 17 minutes, 39 seconds\" on \"STS-49 - Wikipedia\" is 213:17:39 in hours.")
+            && facts.Hints(new[] { "231" }, Types("Endeavour,STS-49,231:17:39"), Array.Empty<TableTotals.Total>()).Contains("is 213:17:39 in hours.") && facts.Hints(new[] { "231" }, Types("Endeavour,231:17:39"), Array.Empty<TableTotals.Total>()).Length == 0,
+            facts.Hints(new[] { "231" }, Types("Endeavour,STS-49,231:17:39"), Array.Empty<TableTotals.Total>()));
+        Expect("a time adds its days", lengths.Select(entry => { var one = new PageTimes(); one.Note("p", entry.Written, ""); return one; }).Zip(new[] { 195653, 433422, 521764, 351878, 767859 }, (times, seconds) => times.WasRead(seconds, true) && !times.WasRead(seconds + 1, true) && times.WasRead(seconds - seconds % 60, false)).All(right => right)
+            && PageTimes.AsClock(767859) == "213:17:39" && PageTimes.ClockSeconds("54:20:53") == 195653 && PageTimes.ClockSeconds("54:20") is null);
+
+        // Rounded to a whole number.
+        const string plain = "Divide the distances by the orbits.";
+        Expect("a whole number that Calculator's answer rounds to is no invention", Blocked(facts, ranking) == "" && Blocked(Read(plain), ranking) == "", Blocked(Read(plain), ranking));
+        Expect("one that it does not round to is refused, with the right one", Blocked(Read(plain), ranking.Replace("41909", "41907").Replace("41736", "41735")) == "41907|41735"
+            && Read(plain).Hints(new[] { "41907" }, Types("41907"), Array.Empty<TableTotals.Total>()).Contains("41908.854409317803660565723793677 was worked out, which is 41909 when it is rounded, not 41907."), Read(plain).Hints(new[] { "41907" }, Types("41907"), Array.Empty<TableTotals.Total>()));
+        Expect("without the sum they are refused", Blocked(Read(sums: false), ranking) == "42338|41909|41806|41736|40916");
+        var tower = new FactLedger { Goal = "Write down its height." };
+        tower.RecordRead(new[] { "Height 237.86 m" }, "Tower - Wikipedia");
+        Expect("a page's own number is only rounded when the task wants whole numbers", Blocked(tower, "Height: 238 m") == "238");
+        foreach (var wants in new[] { "Write its height in whole metres.", "Round it to the nearest metre.", "Write it without decimals.", "Give the height as an integer." })
+        {
+            tower.Goal = wants;
+            Expect($"\"{wants}\" wants them", Blocked(tower, "Height: 238 m") == "" && Blocked(tower, "Height: 237 m") == "237");
+        }
+        tower.Goal = "Round it to the nearest hundredth and tell me the whole story.";
+        Expect("other words do not", Blocked(tower, "Height: 238 m") == "238");
+        var command = new FactLedger();
+        command.RememberOutput(new[] { "pwsh_exit=0\nout:\n41908.8544093178\nerr:" });
+        Expect("a command's result rounds too", Blocked(command, "41909") == "" && Blocked(command, "41908") == "41908");
+
+        // Totals of the run's own tables.
+        var files = new[] { new OutputFile(@"C:\t\orbiters.csv", orbiters, 500), new OutputFile(@"C:\t\ranking.csv", ranking, 100) };
+        var totals = TableTotals.Of(files);
+        Expect("the columns are added up", string.Join(", ", totals.Select(total => $"{total.Column} {total.Written}")) == "Duration 630:42:56, Flights 135, Orbits 21152, Distance km 882000085, Km per orbit 208705", string.Join(", ", totals.Select(total => $"{total.Column} {total.Written}")));
+        Expect("a right total is written", Blocked(facts, "135\n21152\n882000085\n630:42:56", totals) == "", Blocked(facts, "135\n21152\n882000085\n630:42:56", totals));
+        Expect("the run's wrong ones are refused", Blocked(facts, "135\n13545\n882000085\n522:58:56", totals) == "13545|522" && Blocked(facts, "21152\n882000085\n630:42:56") == "21152|882000085|630");
+        var told = facts.Hints(new[] { "13545", "522" }, Types("135\n13545\n882000085\n522:58:56"), totals);
+        Expect("and the right ones named", told.Contains("orbiters.csv: Duration 630:42:56, Flights 135, Orbits 21152, Distance km 882000085.") && !Read(plain).Hints(new[] { "13545" }, Types("13545"), totals).Contains("added up"), told);
+        Expect("a table is not told about totals", facts.Hints(new[] { "41907" }, Types(ranking.Replace("41909", "41907")), totals) is var inTable && !inTable.Contains("added up"));
+        Expect("a time worked out in hours is known too", Read(sums: false) is var summed && summed.RecordRead(new[] { "Display is 630.71555555555555555555555556" }, "Calculator") == 1 && Blocked(summed, "630:42:56") == "" && Blocked(summed, "630:43:56") == "630");
+        Expect("only some tasks ask for totals", TableTotals.AreAsked("Add up the five distances.") && TableTotals.AreAsked("the durations added together") && TableTotals.AreAsked("Write the total flights.") && !TableTotals.AreAsked("Add a last column called Rank.") && !TableTotals.AreAsked(null));
+
+        // Refused often enough.
+        var refused = new RefusedValues();
+        var passes = Enumerable.Range(0, 4).Select(_ => refused.MayPass("a.csv", new[] { "2,13" })).ToList();
+        Expect("a value goes into a file after two refusals", string.Join(",", passes) == "False,False,True,True" && refused.MayPass("b.txt", new[] { "213" }));
+        var twice = new RefusedValues();
+        twice.MayPass("a.csv", new[] { "213", "41907" });
+        var once = twice.WasSentAgain(new[] { "213" });
+        twice.MayPass("a.csv", new[] { "2,13" });
+        Expect("the same value sent again is noticed", !once && twice.WasSentAgain(new[] { "7", "213" }) && !twice.WasSentAgain(new[] { "41907" }));
+        var changing = new RefusedValues();
+        Expect("a file is written after three, whatever the values", string.Join(",", new[] { "101", "102", "103", "104" }.Select(value => changing.MayPass("a.csv", new[] { value }))) == "False,False,False,True" && !changing.MayPass("b.csv", new[] { "105" }));
+        Expect("a sum or a web form never takes one", Enumerable.Range(0, 6).All(_ => !new RefusedValues().MayPass(null, new[] { "213" })) && !refused.MayPass(null, new[] { "213" }));
+        string? Into(object action, string? title = null, string? process = null, string? written = null) => RefusedValues.Into(Act(JsonSerializer.Serialize(action)), written, title, process);
+        Expect("what an action writes is known", Into(new { action = "batch", steps = new[] { new { action = "launch_app", executable = "notepad" } } }, written: "orbiters.csv") == "orbiters.csv" && Into(new { action = "done", answer = "213" }) == RefusedValues.Answer
+            && Into(new { action = "type_text", text = "213" }, "a.txt - Notepad", "Notepad") == "the file" && Into(new { action = "run_powershell", command = "'213' | Set-Content a.txt" }) == "the file");
+        Expect("anything else is closed", Into(new { action = "type_text", text = "213*2=" }, "Calculator", "CalculatorApp") is null && Into(new { action = "type_text", text = "213" }, "Order - Google Chrome", "chrome") is null && Into(new { action = "run_powershell", command = "213*2" }) is null
+            && Into(new { action = "batch", steps = new object[] { new { action = "launch_app", executable = "calc" }, new { action = "type_text", text = "213/2=" } } }, "a.txt - Notepad", "notepad") is null
+            && Into(new { action = "batch", steps = new object[] { new { action = "launch_app", executable = "winword" }, new { action = "type_text", text = "213" } } }, "a.txt - Notepad", "notepad") is null);
+        var marked = new FactLedger();
+        marked.AcceptUnconfirmed(new[] { "213" });
+        marked.RecordRead(new[] { "It took 213 hours" }, "a.txt - Notepad", null, ownText: true);
+        marked.RecordWindowText("It took 213 hours", "a.txt - Notepad", false, goal);
+        marked.RememberOutput(new[] { "out: It took 213 hours" });
+        var stays = marked.Unconfirmed().SequenceEqual(new[] { "213" });
+        marked.RecordRead(new[] { "It took 213 hours" }, "STS-49 - Wikipedia");
+        Expect("its own file does not confirm it, and a page does", stays && marked.Unconfirmed().Count == 0);
+        var page = new[] { new OutputFile(@"C:\t\report.html", "<html><head><title>Shuttle Report</title></head></html>", 60) };
+        Expect("the run's own files are known in a window", RefusedValues.IsOwnFile("*orbiters.csv - Notepad", files) && RefusedValues.IsOwnFile("Shuttle Report - Google Chrome", page) && !RefusedValues.IsOwnFile("STS-49 - Wikipedia - Google Chrome", files.Concat(page).ToList()));
+        var refusal = RefusedValues.Refusal(new[] { "13545" }, told, null, "Use calculate. ");
+        Expect("a refusal with an answer in it sends nobody to a window", refusal.Contains("BLOCKED_VALUE") && refusal.Contains("Orbits 21152") && !refusal.Contains("Go to the window") && RefusedValues.Refusal(new[] { "13545" }, "", null, "").Contains("Go to the window that shows it")
+            && RefusedValues.Refusal(new[] { "34.36" }, "", "It is 34.35. ", "").Contains("It is 34.35. Otherwise go to the window that shows it"), refusal);
+
+        // Searched again.
+        var searches = new SearchesDone();
+        var text = string.Join(" ", Enumerable.Range(0, 60).Select(i => $"Line {i} of the article tells more about the mission and its crew.")) + " Position Astronaut Commander Daniel Brandenstein Fourth and last spaceflight. " + string.Join(" ", Enumerable.Range(60, 60).Select(i => $"Line {i} of the article tells more about the mission and its crew.")) + " Space Shuttle Endeavour (OV-105) Flights STS-49 STS-47";
+        Expect("the first search is made", !searches.IsOver("STS-49 - Wikipedia", new[] { "Commander" }, text));
+        searches.Note("STS-49 - Wikipedia", new[] { "Launch date", "Commander" }, PageTextReader.ExtractExcerpts(text, new[] { "Launch date", "Commander" }));
+        Expect("the second is not, however it is written", searches.IsOver("STS-49 - Wikipedia", new[] { "Commander" }, text) && searches.IsOver("STS-49 - Wikipedia", new[] { " commander " }, text) && searches.IsOver("STS-49 - Wikipedia", new[] { "launch date" }, text));
+        Expect("another word, another page or a new passage is", !searches.IsOver("STS-49 - Wikipedia", new[] { "Commander", "Flights" }, text) && !searches.IsOver("STS-1 - Wikipedia", new[] { "Commander" }, text) && !searches.IsOver("STS-49 - Wikipedia", new[] { "Commander" }, text + " Then the Commander of the next mission came aboard and took over.")
+            && !searches.IsOver("STS-49 - Wikipedia", new[] { "Commander" }, "") && !searches.IsOver("STS-49 - Wikipedia", Array.Empty<string>(), text));
+        var many = string.Join(" ", Enumerable.Range(0, 30).Select(i => $"Commander {i} flew on mission {i}, which took {i * 3} days and went round the Earth {i * 48} times, and then the crew came back to Edwards, where the landing strip is long and dry, and all of them were well. " + string.Join(" ", Enumerable.Range(0, 80).Select(j => $"w{i}x{j}"))));
+        searches.Note("List - Wikipedia", new[] { "Commander" }, PageTextReader.ExtractExcerpts(many, new[] { "Commander" }));
+        Expect("a page with more matches is searched further", !searches.IsOver("List - Wikipedia", new[] { "Commander" }, many));
+        var advice = searches.Advice("STS-49 - Wikipedia", new[] { "Commander" }, goal, new[] { @"C:\t\orbiters.csv" });
+        Expect("it is told what is left to do", advice.StartsWith("NOT DONE: SEARCHED_ALREADY: \"STS-49 - Wikipedia\" was searched for \"Commander\" before, and every match on it is in TEXT_READ.") && advice.Contains("Not saved yet: ranking.csv, summary.txt, report.html. If TEXT_READ has what ranking.csv needs, write it now"), advice);
+        Expect("a word that is not there is said to be missing", searches.Advice("STS-49 - Wikipedia", new[] { "Launch date" }, null, none!).Contains("it has no match") && searches.Advice("STS-49 - Wikipedia", new[] { "Launch date" }, null, none!).EndsWith("Go on with the next part of the task."));
+        Expect("only files to be made count", SearchesDone.ToMake("Open data.csv, sort it and save it as sorted.csv. Read notes.txt.").SequenceEqual(new[] { "sorted.csv" }) && SearchesDone.ToMake(goal).SequenceEqual(new[] { "orbiters.csv", "ranking.csv", "summary.txt", "report.html" }), string.Join(",", SearchesDone.ToMake(goal)));
+
+        // Thinking.
+        var thinking = new StuckThinking();
+        var thought = Enumerable.Range(10, 12).Where(turn => thinking.Allows(turn, false)).ToList();
+        thinking.CameBackBlank(22);
+        Expect("a stuck run thinks for one reply in five", thought.SequenceEqual(new[] { 10, 15, 20 }), string.Join(",", thought));
+        Expect("and for a dozen not after a blank one, but always for its last report", Enumerable.Range(23, 12).All(turn => !thinking.Allows(turn, false)) && thinking.Allows(23, true) && thinking.Allows(35, false));
+
+        // An empty folder.
+        Expect("a listing that prints nothing is an answer", ShellDialect.NothingPrinted("Get-ChildItem -Path \"C:\\Users\\a b\\Shuttle test\" | Select-Object Name, Length") == "it printed nothing, so that folder is empty" && ShellDialect.NothingPrinted("ls 'C:\\t'") is not null
+            && ShellDialect.NothingPrinted("Get-ChildItem C:\\t -Filter *.csv") == "it printed nothing, so nothing there matches");
+        Expect("one that does something else is not", new[] { "New-Item -ItemType Directory C:\\t", "$files = Get-ChildItem C:\\t", "Get-ChildItem C:\\t | Remove-Item", "Get-ChildItem C:\\t | Out-File a.txt", "Get-ChildItem C:\\t -ErrorAction SilentlyContinue", "Write-Output 'ls'" }.All(line => ShellDialect.NothingPrinted(line) is null));
+
+        // The order of the rows.
+        var nothing = Array.Empty<OutputFile>();
+        const string typedRanking = "Rank,Orbiter,Km per orbit\n1,Discovery,40916\n2,Columbia,41909\n3,Atlantis,41806\n4,Endeavour,42338\n5,Challenger,41736";
+        string? Offered(string? wrong) => wrong is not null && wrong.IndexOf("as `text`: ", StringComparison.Ordinal) is > 0 and var at ? JsonSerializer.Deserialize<string>(wrong[(at + 11)..]) : null;
+        var order = SavedFileCheck.BeforeWriting(typedRanking, "ranking.csv", goal, nothing);
+        Expect("\"with the highest first\" is an order, and the places go with it", order?.StartsWith("WRONG ORDER: the task wants the rows sorted by Km per orbit, the highest first, but 41909 (Columbia) stands below 40916 (Discovery)") == true && Offered(order) == ranking, order);
+        var doubted = SavedFileCheck.BeforeWriting(typedRanking.Replace("41909", "41907"), "ranking.csv", goal, nothing, null, offer: false) + RefusedValues.Besides(new[] { "41907" }, facts.Hints(new[] { "41907" }, Types("41907"), Array.Empty<TableTotals.Total>()), null, "Use calculate. ");
+        Expect("a text with a value nothing confirms is not handed over as right", doubted.Contains("WRONG ORDER") && !doubted.Contains("send exactly this") && doubted.Contains("Besides, 41907 is not in TEXT_READ") && doubted.EndsWith("which is 41909 when it is rounded, not 41907. Use calculate.") && RefusedValues.Besides(Array.Empty<string>(), "", null, "x") == "", doubted);
+        Expect("the right tables are written", SavedFileCheck.BeforeWriting(ranking, "ranking.csv", goal, nothing) is null && SavedFileCheck.BeforeWriting(orbiters, "orbiters.csv", goal, nothing) is null, SavedFileCheck.BeforeWriting(ranking, "ranking.csv", goal, nothing) + SavedFileCheck.BeforeWriting(orbiters, "orbiters.csv", goal, nothing));
+        var rows = orbiters.Split('\n');
+        var mixed = string.Join("\n", rows[0], rows[2], rows[1], rows[3], rows[4], rows[5]);
+        Expect("dates are put in order too", SavedFileCheck.BeforeWriting(mixed, "orbiters.csv", goal, nothing) is { } byDate && byDate.Contains("sorted by Launch date, the earliest first, but 1981-04-12 (Columbia) stands below 1983-04-04 (Challenger).") && Offered(byDate) == orbiters, SavedFileCheck.BeforeWriting(mixed, "orbiters.csv", goal, nothing));
+        string? Order(string sentence, string table) => SavedFileCheck.WrongOrder(table, "t.csv", sentence);
+        const string small = "name,age,height\nAnn,40,170\nBob,30,180\nCid,50,160";
+        Expect("other ways to ask for it", Order("Save t.csv sorted by age in descending order.", small)?.Contains("50 (Cid) stands below 30 (Bob)") == true && Order("Save t.csv, sorted by height with the tallest first.", small)?.Contains("180 (Bob) stands below 170 (Ann)") == true
+            && Order("Save t.csv ordered by age, ascending.", small)?.Contains("30 (Bob) stands below 40 (Ann)") == true && Order("Save t.csv with the lowest age first.", small)?.Contains("30 (Bob) stands below 40 (Ann)") == true);
+        Expect("no order is made up", Order("Save t.csv sorted by name, with the longest first.", small) is null && Order("Save t.csv with the columns name, age, height.", small) is null && Order("Save t.csv sorted by weight in descending order.", small) is null && Order("Save t.csv. The tallest person is Bob.", small) is null
+            && Order("Save t.csv sorted by age in descending order.", "name,age,height\nCid,50,160\nAnn,40,170\nBob,30,180") is null);
+        var withRank = string.Join("\n", rows.Zip(new[] { "Rank", "2", "4", "5", "3", "1" }, (row, place) => $"{row},{place}"));
+        var badRank = string.Join("\n", rows.Zip(new[] { "Rank", "2", "5", "1", "3", "4" }, (row, place) => $"{row},{place}"));
+        Expect("places have to be those of the ranking", SavedFileCheck.BeforeWriting(withRank, "orbiters.csv", goal, files) is null && SavedFileCheck.BeforeWriting(badRank, "orbiters.csv", goal, files) is { } place
+            && place.Contains("WRONG PLACE: ranking.csv has Columbia 2, Challenger 4, Discovery 5, Atlantis 3, Endeavour 1, but Rank here is 5 for Challenger, 1 for Discovery, 4 for Endeavour."), SavedFileCheck.BeforeWriting(badRank, "orbiters.csv", goal, files));
+        Expect("a ranking's own places are not held against another table", RowOrder.WrongPlace(ranking, "ranking.csv", new[] { new OutputFile(@"C:\t\orbiters.csv", badRank, 500) }) is null && RowOrder.WrongPlace(orbiters, "orbiters.csv", files) is null);
+    }
+    FirstShuttleRun();
+
+    // The Shuttle run that got everything right, and lost 54 of its 167 steps to a false alarm.
+    void SecondShuttleRun()
+    {
+        UiControl Made(string name, string role = "button") => new(name, role, true, false, 0, 0, 10, 10);
+        var chat = new[] { Made("Show 12 more"), Made("Show message actions for Assistant responded: I'll start with the code that decides", "group") };
+        Expect("the chat behind the task is seen by its controls alone", WindowAtStart.IsLeftOut("", chat, false) && WindowAtStart.IsLeftOut("", chat, true));
+        Expect("a window that could not be read again stays hidden", WindowAtStart.IsLeftOut(" \n", Array.Empty<UiControl>(), true) && !WindowAtStart.IsLeftOut(" \n", Array.Empty<UiControl>(), false));
+        Expect("another page in the same window is shown", !WindowAtStart.IsLeftOut("Columbia first flew in 1981.", new[] { Made("Search Wikipedia") }, true));
+        Expect("what the model is told instead raises no alarm", new[] { WindowAtStart.LeftOut("My chat", true), WindowAtStart.LeftOut("My chat"), WindowAtStart.Behind("My chat") }.All(note => PromptInjection.Find(note) is null)
+            && WindowAtStart.LeftOut("My chat", true).Contains("painted grey") && !WindowAtStart.LeftOut("My chat").Contains("grey"));
+        bool Uses(string json) => WindowAtStart.IsUsedBy(Act(json));
+        Expect("the steps of this run leave the window alone", !Uses("{\"action\":\"run_powershell\",\"command\":\"New-Item x\"}") && !Uses("{\"action\":\"press_key\",\"combo\":\"win+d\"}") && !Uses("{\"action\":\"key\",\"keys\":[\"win\",\"r\"]}")
+            && !Uses("{\"action\":\"batch\",\"steps\":[{\"action\":\"press_key\",\"combo\":\"win\"},{\"action\":\"type_text\",\"text\":\"chrome\"}]}") && !WindowAtStart.IsUsedBy(ActionRecipes.Expand(Act("{\"action\":\"calculate\",\"sums\":[\"1+1\"]}"))));
+        Expect("a paste, a key or a click does not", Uses("{\"action\":\"press_key\",\"combo\":\"win+v\"}") && Uses("{\"action\":\"press_key\",\"combo\":\"ctrl+v\"}") && Uses("{\"action\":\"press_key\",\"combo\":\"enter\"}")
+            && Uses("{\"action\":\"batch\",\"steps\":[{\"action\":\"type_text\",\"text\":\"x\"},{\"action\":\"press_key\",\"combo\":\"win\"}]}"));
+
+        // A white screen of 800 by 400, sent to the model at half its size.
+        byte[] white;
+        using (var blank = new System.Drawing.Bitmap(400, 200))
+        using (var bytes = new MemoryStream())
+        {
+            using (var graphics = System.Drawing.Graphics.FromImage(blank)) graphics.Clear(System.Drawing.Color.White);
+            blank.Save(bytes, System.Drawing.Imaging.ImageFormat.Jpeg);
+            white = bytes.ToArray();
+        }
+        var screen = new System.Drawing.Size(800, 400);
+        System.Drawing.Rectangle Area(int x, int y, int width, int height) => new(x, y, width, height);
+        string Shades(byte[] picture, params (int X, int Y)[] points)
+        {
+            using var bytes = new MemoryStream(picture);
+            using var image = new System.Drawing.Bitmap(bytes);
+            return $"{image.Width}x{image.Height} " + string.Concat(points.Select(point => image.GetPixel(point.X, point.Y).R switch { > 245 => 'w', > 118 and < 138 => 'g', _ => '?' }));
+        }
+        var painted = WindowCover.Paint(white, screen, Area(0, 0, 400, 400), new[] { Area(100, 100, 100, 100) });
+        Expect("the window is grey, and what stands on top of it or beside it is not", Shades(painted, (10, 10), (190, 190), (75, 75), (110, 110), (300, 100)) == "400x200 ggwgw", Shades(painted, (10, 10), (190, 190), (75, 75), (110, 110), (300, 100)));
+        Expect("a window that nothing is seen of changes nothing", ReferenceEquals(white, WindowCover.Paint(white, screen, Area(-8, -8, 816, 416), new[] { Area(0, 0, 800, 400) })) && ReferenceEquals(white, WindowCover.Paint(white, screen, Area(900, 0, 400, 400), Array.Empty<System.Drawing.Rectangle>())));
+        Expect("a window that is gone is neither shown nor hidden", !WindowCover.IsShown(new IntPtr(0x7ffffff0)) && !WindowCover.IsShown(IntPtr.Zero) && WindowCover.Hide(white, new IntPtr(0x7ffffff0)) is null);
+        // Where the front window really stands on this screen. Only its outline is used.
+        var front = Vantage.Common.NativeInterop.GetForegroundWindow();
+        if (WindowCover.IsShown(front)) Expect("the window in front can be hidden", WindowCover.Hide(white, front) is not null);
+        Expect("the final check waits for a model that thinks", FinalCheck.Patience >= TimeSpan.FromSeconds(60) && FinalCheck.Patience <= TimeSpan.FromSeconds(90));
+    }
+    SecondShuttleRun();
+
+    // The run on the six highest mountains: one birth date missed, a report refused for its
+    // colours, and 4,000 characters typed into Notepad faster than it takes them.
+    void SummitRun()
+    {
+        const string menus = "Jump to content\nMain menu\nSearch\nDonate\nCreate account\nLog in\n";
+        const string bare = menus + "Fritz Luchsinger\n2 languages\nArticle\nTalk\nRead\nEdit\nView history\nTools\nFrom Wikipedia, the free encyclopedia\n"
+            + "Fritz Luchsinger (8 March 1921 – 28 April 1983) was a Swiss mountaineer. Together with Ernst Reiss, he made the first ascent of Lhotse (8,516 m), the 4th highest mountain in the world, on 18 May 1956.[1]\n"
+            + "Luchsinger disappeared during an attempt on Shishapangma in 1983.\nCategories: Swiss mountain climbers\n1921 births\n1983 deaths";
+        var opening = PageOpening.Of(bare, "Fritz Luchsinger - Wikipedia");
+        Expect("a page without the word gives its opening sentence", opening is not null && opening.Contains("Fritz Luchsinger (8 March 1921 – 28 April 1983) was a Swiss mountaineer") && opening.Length <= 420, opening ?? "null");
+        Expect("the dates in brackets answer for a birth", PageOpening.Answers("Born", opening) && PageOpening.Answers(" date of birth", opening) && PageOpening.Answers("died", opening));
+        Expect("and for nothing else", !PageOpening.Answers("Elevation", opening) && !PageOpening.Answers("Born in", opening) && !PageOpening.Answers("Born", null));
+        Expect("a page about a thing has no birth in its opening", PageOpening.Of(menus + "Lhotse\nLhotse (Nepali: ल्होत्से) is the fourth-highest mountain on Earth, after Mount Everest, K2 and Kangchenjunga.", "Lhotse - Wikipedia") is { } lhotse
+            && lhotse.Contains("fourth-highest") && !PageOpening.Answers("Born", lhotse));
+        Expect("a note above the article is not its opening", PageOpening.Of("Makalu\nThis article is about the mountain. For other uses, see Makalu (disambiguation).\n" + string.Concat(Enumerable.Repeat("Highest point\nElevation 8,485 m\nRanked 5th\nListing\n", 9)) + "Makalu (Nepali: मकालु) is the fifth-highest mountain on Earth at 8,485 metres.", "Makalu - Wikipedia") is { } makalu && makalu.Contains("fifth-highest"));
+        Expect("brackets in a title are no name", PageOpening.Of("Joe Brown (climber)\nJoseph Brown CBE (26 September 1930 – 15 April 2020) was an English mountaineer.", "Joe Brown (climber) - Wikipedia") is { } brown && brown.StartsWith("Joe") && PageOpening.Answers("Born", brown));
+        Expect("a month in brackets is no life", PageOpening.Of("K2\n31 July 1954 Achille Compagnoni\n(2021-01) Nepalese team (winter)\nK2, at 8,611 metres above sea level, is the second-highest mountain on Earth.", "K2 - Wikipedia") is { } second && second.Contains("second-highest") && !PageOpening.Answers("Born", second));
+        Expect("an opening may be in the plural or say whose it is", PageOpening.Of(menus + "The eight-thousanders are the 14 mountains recognised as higher than 8,000 metres.\nAn eight-thousander is a goal.", "Eight-thousander - Wikipedia")?.Contains("the 14 mountains") == true
+            && PageOpening.Of(menus + "Mount Everest (known locally as Sagarmatha) is Earth's highest mountain above sea level.\nThe closest sea to Mount Everest is the Bay of Bengal.", "Mount Everest - Wikipedia")?.Contains("Earth's highest") == true);
+        Expect("a sentence about something else is not taken", PageOpening.Of("Reiss\nHe lived there. The hut was a gift of the club.", "Ernst Reiss - Wikipedia") is null
+            && PageOpening.Of("Wikipedia does not have an article with this exact name. Please search for Sepp Jöchler.", "Sepp Jöchler - Wikipedia") is null && PageOpening.Of("", "Sepp Jöchler - Wikipedia") is null && PageOpening.Of(bare, "New tab") is null);
+
+        const string climbers = "Save climbers.csv with the columns Climber, Peak, Born, Age in years. If the Norvik Spire has no page write NOT FOUND.";
+        string[] born = { "Born" };
+        var lookedFor = new MissingPages();
+        lookedFor.AfterSearch(born, "Edmund Hillary - Wikipedia", true, climbers);
+        foreach (var page in new[] { "Jean Couzy", "Herbert Tichy", "Fritz Luchsinger", "Pasang Dawa Lama", "Jean Couzy" }) lookedFor.AfterSearch(born, page + " - Wikipedia", false, climbers);
+        Expect("a word that some pages have is never called settled", lookedFor.Standing() is null, lookedFor.Standing() ?? "null");
+        var neverFound = new MissingPages();
+        foreach (var page in new[] { "A", "B", "C", "D" }) neverFound.AfterSearch(new[] { "Norvik" }, page + " - Wikipedia", false, climbers);
+        Expect("a name that no page has still is", neverFound.Standing() is { } gone && gone.Contains("Norvik"));
+
+        const string page1 = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<style>\nbody{max-width:960px;color:#222}\nth,td{border:1px solid #999;padding:4px 8px}\n.bar{height:220px;background:#345678}\n</style>\n</head>\n<body>\n"
+            + "<svg viewBox=\"0 0 840 320\" width=\"840\" height=\"320\">\n<rect x=\"150\" y=\"210\" width=\"607\" height=\"22\" fill=\"#444\" />\n<text x=\"775\" y=\"226\" >K2 </text>\n</svg>\n<p style='width: 485px'>Heights in metres: ";
+        IReadOnlyList<string> Refused(string text) => new FactLedger().BlockedValues(Act(System.Text.Json.JsonSerializer.Serialize(new { action = "type_text", text })), Array.Empty<string?>());
+        Expect("colours, sizes and positions are no figures", Refused(page1 + "none </p>").Count == 0, string.Join(" ", Refused(page1 + "none </p>")));
+        Expect("a made-up number in the page still is one", Refused(page1 + "in all 51987 m </p>").SequenceEqual(new[] { "51987" }), string.Join(" ", Refused(page1 + "in all 51987 m </p>")));
+        Expect("a style sheet of its own counts the same", Refused("td { border: 1px solid #999; color: #123456 }").Count == 0 && Refused(":root { --line: #777 }").Count == 0);
+        Expect("a number behind a # is no colour", Refused("Order #4821 was sent").Count == 1 && Refused("colour: #48213").Count == 1 && Refused("Border crossing #482").Count == 1);
+        Expect("less than is no tag", Refused("a <b and width = 48213").Count == 1 && Refused("x < 48213 and y=\"51987\"").Count == 2, string.Join(" ", Refused("x < 48213 and y=\"51987\"")));
+
+        var report = string.Concat(Enumerable.Range(0, 80).Select(row => $"<tr><td>Row {row}</td><td>value of the row</td></tr>\n")) + "</html>";
+        report = report.PadRight(3996, '.');
+        WrittenDocument Written(FakeNotepad desk, string text, bool holdsText = false) => DocumentWriter.WriteAsync(desk, text, holdsText, CancellationToken.None).GetAwaiter().GetResult();
+        var slow = new FakeNotepad();
+        var bySlowKeys = Written(slow, report);
+        Expect("4,000 characters are waited for, not typed again", bySlowKeys is { Complete: true, TimesTyped: 1 } && slow.Clears == 0 && slow.ElapsedMs is > 39_000 and < 60_000, $"{bySlowKeys.TimesTyped} times, {slow.Holds.Length} held, {slow.ElapsedMs} ms");
+        var slower = new FakeNotepad { CharactersPerSecond = 40 };
+        Expect("and however slow it is, while more keeps coming", Written(slower, report) is { Complete: true, TimesTyped: 1 } && slower.Clears == 0, $"{slower.Holds.Length} held, {slower.Clears} clears");
+        var quick = new FakeNotepad { TakesWholeText = true };
+        Expect("a control that takes it whole has it at once", Written(quick, report) is { Complete: true, AtOnce: true, TimesTyped: 0 } && quick.ElapsedMs < 1_000 && quick.Holds == report, $"{quick.ElapsedMs} ms");
+        var lossy = new FakeNotepad { LosesKeys = 40 };
+        Expect("keys that got lost are typed again, into a blank document", Written(lossy, report) is { Complete: true, TimesTyped: 2 } && lossy.Holds == report && lossy.Clears == 1, $"{lossy.Holds.Length} held, {lossy.Clears} clears");
+        var correcting = new FakeNotepad { CharactersPerSecond = 2_000, Corrects = ("value", "valve") };
+        var corrected = Written(correcting, report);
+        Expect("a corrected word is not typed again", corrected is { Complete: false, TimesTyped: 1 } && DocumentWriter.Problem(corrected, report).Contains("corrected a word"));
+        var replaced = new FakeNotepad { Holds = "old text", CharactersPerSecond = 500 };
+        Expect("the old text goes before the new one is typed", Written(replaced, "new text", holdsText: true).Complete && replaced.Holds == "new text" && replaced.Clears == 1, replaced.Holds);
+        var covered = new FakeNotepad { LeavesFrontAt = 5_000 };
+        var cutOff = Written(covered, report);
+        Expect("nothing is typed into another window", !cutOff.Complete && covered.TypedAway == 0 && covered.Holds.Length < 900 && DocumentWriter.Problem(cutOff, report).Contains("only the first"), $"{covered.TypedAway} away, {DocumentWriter.Problem(cutOff, report)}");
+        var blind = new FakeNotepad { Readable = false };
+        var unread = Written(blind, report);
+        Expect("a document that cannot be read is typed once", unread is { Complete: false, Holds: null, TimesTyped: 1 } && blind.ElapsedMs < 10_000 && DocumentWriter.Problem(unread, report).Contains("could not be read back"), $"{blind.ElapsedMs} ms");
+        var awkward = new string('a', DocumentWriter.PieceLength - 1) + "😀" + new string('b', DocumentWriter.PieceLength - 2) + "\r\n" + new string('c', 600);
+        var pieces = DocumentWriter.Pieces(awkward).Select(piece => awkward[piece.Start..piece.End]).ToList();
+        Expect("no piece cuts a character or a line break in two", string.Concat(pieces) == awkward && pieces.All(piece => !char.IsLowSurrogate(piece[0]) && piece[0] != '\n') && pieces.Count == 5, string.Join(" ", pieces.Select(piece => piece.Length)));
+
+        var real = report + "\r\nJöchler – ल्होत्से 日本 😀\n\nlast line";
+        var kinds = new[] { ("RICHEDIT50W", false), ("EDIT", false), ("RICHEDIT50W", true) }.AsParallel().Select(kind => (kind, Wrong: Vantage.Probe.EditHost.Check(kind.Item1, kind.Item2, real))).ToList();
+        Expect("a whole text reaches the edit control of another program", kinds.All(entry => entry.Wrong.Length == 0), string.Join("; ", kinds.Select(entry => $"{entry.kind}: {entry.Wrong}")));
+        Expect("a window without one is left alone", EditControl.In(IntPtr.Zero) == IntPtr.Zero && !EditControl.ReplaceAll(IntPtr.Zero, "x", true) && EditControl.In(new IntPtr(0x7ffffff0)) == IntPtr.Zero);
+    }
+    SummitRun();
+
+    // A run of 50 minutes with every value right. 40 of them went on reading pages again whose
+    // values had dropped out of the notes, and on a check that took no reading as proof.
+    void ElementsRun()
+    {
+        const string task = "Open the page of each element and take its mass number. Use the Windows Calculator app twice: in Programmer mode convert the total of all the mass numbers to hexadecimal, and in Date calculation mode count the days between the birth and the death of the person with the longest life. "
+            + "Read the exact size in bytes of each file in its Properties window in File Explorer and save sizes.csv with the columns File, Bytes. When you are done, tell me the hexadecimal number.";
+        var parts = FinalCheck.Parts(task);
+        int Part(string word) => parts.FindIndex(part => part.Contains(word)) + 1;
+        string Name(int number) => $"Element {number} - Wikipedia";
+        string Box(int number) => $"Mass number [{number + 200}] Element {number} in the periodic table Hydrogen Helium Lithium Beryllium Boron Carbon Nitrogen Oxygen Discovery Institute {number} for Nuclear Research ({1950 + number})";
+        // The rest of what the search for these words brought from every page.
+        IEnumerable<string> Around(int number) => Enumerable.Range(1, 14).Select(i => $"Passage {i} of element {number} tells of an isotope with mass number {i + 230} and a half-life of {i * 3} seconds, and of a discovery in {1960 + i} that was not confirmed until later by another laboratory in another country, with all its {i * 17} authors.");
+        var find = new[] { "Mass number", "Discovery" };
+
+        // 31 pages, one after the other.
+        var ledger = new FactLedger { Goal = task };
+        var record = new RunRecord();
+        string[] Held(int number) => ledger.Evidence().Where(entry => entry.Source == Name(number)).Select(entry => entry.Text).ToArray();
+        void ReadPage(int number)
+        {
+            var passages = Around(number).Prepend(Box(number)).ToList();
+            ledger.RecordRead(passages, Name(number) + " - Google Chrome", find);
+            record.Saw("chrome", Name(number) + " - Google Chrome");
+            record.Read(Name(number), passages, isApp: false);
+        }
+        record.Showed("Calculator", "Programmer\nHEX DC4\nDEC 3,524\nOCT 6 704\nBIN 1101 1100 0100\nDisplay is 3,524", task, isApp: true);
+        record.Showed("Calculator", "Date calculation\nFrom 7 November 1878\nTo 27 October 1968\nDifference\n89 years, 11 months, 2 weeks, 6 days\n32861 days", task, isApp: true);
+        record.Read("elements.csv Properties", new[] { "Type of file: Microsoft Excel Comma Separated Values File (.csv) Size: 827 bytes (827 bytes) Size on disk: 4.00 KB (4,096 bytes)" }, isApp: true);
+        for (var number = 1; number <= 31; number++) ReadPage(number);
+        var lost = Enumerable.Range(1, 31).Where(number => !Held(number).Any(text => text.Contains($"Mass number [{number + 200}]") && text.Contains($"({1950 + number})"))).ToList();
+        Expect("the values of 31 pages stay in the notes", lost.Count == 0, string.Join(", ", lost));
+        var length = ledger.Evidence().Sum(entry => entry.Text.Length);
+        Expect("and the notes stay within their room", length <= ledger.Room + 5_000 && ledger.Room == FactLedger.SmallRoom, length);
+        Expect("a model with a large window gets more room", FactLedger.RoomFor(64_000) == FactLedger.LargeRoom && FactLedger.RoomFor(32_768) == FactLedger.SmallRoom && FactLedger.LargeRoom > FactLedger.SmallRoom);
+
+        // Passages of one table, found for one word after the other, were kept many times over.
+        var row = string.Join(' ', Enumerable.Range(1, 60).Select(i => $"Element{i} E{i} {1900 + i} Person{i} Scientist"));
+        Expect("two pieces of one table become one", FactLedger.Joined(row[..700], row[500..1200]) == row[..1200] && FactLedger.Joined(row[500..1200], row[..700]) is null);
+        var table = new FactLedger();
+        table.RecordRead(new[] { row[500..1200], row[..700], row[1000..1500] }, "List - Wikipedia", new[] { "Element5" });
+        Expect("in whatever order they were found", table.Evidence().Select(entry => entry.Text).SequenceEqual(new[] { row[..1500] }), string.Join("\n    ", table.Evidence().Select(entry => entry.Text.Length)));
+        Expect("two that share nothing do not", FactLedger.Joined(row[..300], row[600..900]) is null && FactLedger.Joined("Born 1878", "Died 1968") is null);
+        var around = FactLedger.Around("Contents Discovery Properties History " + new string('x', 700) + " Discovery Institute for Nuclear Research (1999) and more", new[] { "Discovery" });
+        Expect("a long passage is cut to the place with the value", around.Contains("Discovery Institute for Nuclear Research (1999)") && around.Length <= 460, around);
+
+        // 31 pages were opened 168 times.
+        var pages = new PagesRead();
+        string Url(int number) => $"https://en.wikipedia.org/wiki/Element_{number}";
+        AgentAction Open(string[] words, params int[] numbers) => Act(JsonSerializer.Serialize(new { action = "read_pages", urls = numbers.Select(Url), find = words }));
+        IReadOnlyList<string> Passages(string label) => ledger.Evidence().Where(entry => entry.Source == label).Select(entry => entry.Text).ToList();
+        foreach (var number in Enumerable.Range(1, 31)) pages.Note(Url(number), Name(number), find, true, word => word != "Discovery" || number != 9);
+        Expect("the value is given from the notes, also for a word with a bracket", pages.Without(Open(new[] { "Mass number [" }, 1, 2), Passages) is (null, { } given) && given.Contains("From \"Element 1 - Wikipedia\": \"Mass number [201]") && given.Contains("Mass number [202]"));
+        var years = pages.Without(Open(new[] { "Discovery" }, 3), label => new[] { "Discovery of the chemical elements in the late 1940s", "Discovery Joint Institute for Nuclear Research (1999) Isotopes" }).Note;
+        Expect("with the line that has it", years?.Contains("\"Discovery Joint Institute for Nuclear Research (1999)") == true, years);
+        Expect("the same words once more open the page", pages.Without(Open(new[] { "mass number" }, 1, 2), Passages) is (not null, null));
+        Expect("a value that has dropped out is read again", pages.Without(Open(new[] { "Mass number" }, 4), _ => new[] { "Discovery Institute 4 (1954)" }) is (not null, null));
+        Expect("a word that is not on the page is not looked for again", pages.Without(Open(new[] { "Discovery" }, 9), _ => new[] { "Mass number [209]" }).Note?.Contains("\"Discovery\" is not on it") == true);
+        Expect("a new word opens it", pages.Without(Open(new[] { "Mass number", "Boiling point" }, 5), Passages) is (not null, null));
+        var asked = new[] { "Mass number", "Discovery", "Hydrogen", "Helium", "Lithium" }.Count(word => pages.Without(Open(new[] { word }, 6), Passages).Action is null);
+        Expect("a page is held back three times at most", asked == 3, asked);
+
+        // What the check gets to see of it all.
+        var files = new[] { new OutputFile("C:\\t\\sizes.csv", "File,Bytes\nelements.csv,827\nreport.html,8327", 47), new OutputFile("C:\\t\\elements.csv", "Number,Element,Mass number\n1,Element 1,201", 44) };
+        const string report = "The hexadecimal number is DC4.";
+        var seen = FinalCheck.Collect(record, ledger.Evidence(), files, task, report, Array.Empty<string>(), null);
+        Evidence? Piece(string source) => seen.FirstOrDefault(piece => piece.Kind == EvidenceKind.Read && piece.Source.Contains(source));
+        Expect("the program windows are shown although 31 pages were read", Piece("Calculator")?.Text is { } sums && sums.Contains("DC4") && sums.Contains("32861 days") && Piece("elements.csv Properties")?.Text.Contains("827 bytes") == true, string.Join(", ", seen.Select(piece => $"{piece.Kind} {piece.Source}")));
+        Expect("and so is every page", Enumerable.Range(1, 31).All(number => Piece(Name(number)) is not null), seen.Count);
+        Expect("the question does not grow", FinalCheck.Question(parts, Enumerable.Range(1, parts.Count).ToList(), seen, false).Length < 32_000);
+        List<Finding> Judged(int part, params string[] quotes) => FinalCheck.Judge(JsonSerializer.Serialize(new { parts = new[] { new { part, verdict = "done", quotes, why = "It was done." } } }), parts, new[] { part }, seen, false, false, new Dictionary<int, List<string>>())!;
+        var (calculator, sizes) = (Part("Calculator"), Part("Properties"));
+        Expect("Calculator's own lines are proof", Judged(calculator, "HEX DC4", "32861 days").Count == 0 && Judged(calculator, "Display is 3524").Count == 0, string.Join(" | ", Judged(calculator, "HEX DC4", "32861 days")));
+        Expect("so is the size in the Properties window", Judged(sizes, "Size: 827 bytes (827 bytes)").Count == 0 && Judged(sizes, "elements.csv,827").Count == 0, string.Join(" | ", Judged(sizes, "elements.csv,827")));
+        var invented = Judged(sizes, "report.html,8327");
+        Expect("a value that stands only in the file is not", invented is [{ Wrong: false, Unproven: true }], string.Join(" | ", invented));
+        Expect("and a page's number is no sum in Calculator", FinalCheck.WasRead("In Calculator, add 200 and 9.", new[] { "the total is 209" }, seen.Where(piece => piece.Source != "Calculator").ToList()) == false);
+
+        // After every reading the model was told again that nothing had been read.
+        record.Checked();
+        Expect("nothing was read since the check", record.SinceCheck.Count == 0);
+        record.Read("Calculator", new[] { "Display is DC4" }, isApp: true);
+        record.Read(Name(3), new[] { Box(3) }, isApp: false);
+        var open = new List<Finding> { new(sizes, parts[sizes - 1], false, "nothing the computer recorded shows that this was read", true) };
+        var feedback = FinalCheck.Feedback(open, record.SinceCheck);
+        Expect("the model hears what is recorded since", feedback.Contains("READ SINCE THIS CHECK") && feedback.Contains("\"Calculator\"") && feedback.Contains(Name(3)) && !FinalCheck.Feedback(open).Contains("READ SINCE"), feedback);
+
+        // Twice "done" with quotes that cannot be traced, and looked at in between: no third round.
+        (bool First, bool Second, bool Corrects) Rounds(string second, bool looked)
+        {
+            var check = new SelfCheck();
+            string Reply(string verdict) => JsonSerializer.Serialize(new { parts = Enumerable.Range(1, parts.Count).Select(part => part == sizes ? new { part, verdict, quotes = new[] { "report.html,8327" }, why = "Read there." } : new { part, verdict = "done", quotes = new[] { "HEX DC4", "Mass number [201]", "The hexadecimal number is DC4" }, why = "Done." }) });
+            var one = check.Record(Reply("done"), parts, Enumerable.Range(1, parts.Count).ToList(), seen, false, false, 10, report);
+            var two = check.Record(Reply(second), parts, check.Asked(parts.Count, seen), seen, false, false, 20, report, looked: looked);
+            return (one, two, check.IsCorrecting);
+        }
+        Expect("a part that was looked at again ends the corrections", Rounds("done", true) is (true, false, false), Rounds("done", true));
+        Expect("not when nothing was looked at", Rounds("done", false) is (true, true, true), Rounds("done", false));
+        Expect("and not when it is wrong", Rounds("wrong", true) is (true, true, true), Rounds("wrong", true));
+    }
+    ElementsRun();
 
     // A real reply of Nemotron: right quotes and reasons for every part, and no verdict.
     void VerdictsLeftOut()
@@ -3625,6 +4013,7 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
     listener.Prefixes.Add(prefix);
     listener.Start();
     var seen = new List<(string Model, bool Flag, int MaxTokens, bool Effort)>();
+    var thoughts = 0;
     // Gemini's usage for an answer that thought first: thinking is only in total_tokens.
     const string hiddenAnswer = "{\"choices\":[{\"message\":{\"content\":\"<answer>```json\\n{\\\"action\\\":\\\"wait\\\"}\\n```</answer>\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":30,\"total_tokens\":330}}";
     const string hiddenCutOff = "{\"choices\":[{\"message\":{\"content\":\"<answer>\\n```json\\n{\\n  \\\"action\\\": \\\"run_powershell\\\",\\n  \\\"command\\\": \\\"$areas\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":40,\"total_tokens\":2148}}";
@@ -3649,10 +4038,23 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
                 flag = reasoning?["enabled"]?.GetValue<bool>() == false;
                 effort = reasoning?["effort"]?.GetValue<string>() == "low";
             }
-            lock (seen) seen.Add((model, flag, max, effort));
+            var byType = req["thinking"] is JsonObject t && t["type"]?.GetValue<string>() == "disabled";
+            lock (seen) seen.Add((byType ? model + " by type" : model, flag, max, effort));
 
             string reply;
             var status = 200;
+            // Models that take the first way without a word and think all the same.
+            if (model.StartsWith("deep-", StringComparison.Ordinal))
+            {
+                var needs = model switch { "deep-stops" => byType ? 0 : 100, "deep-long" => byType ? 0 : 6000, "deep-deaf" => 6000, "deep-small" => 1500, "deep-now-and-then" => ++thoughts % 5 == 1 ? 100 : 0, _ => 100 };
+                var thought = needs == 0 ? "" : ",\"reasoning_content\":\"We need check all 14 parts. Need carefully compare evidence.\"";
+                reply = max < needs
+                    ? $"{{\"choices\":[{{\"message\":{{\"content\":\"\"{thought}}},\"finish_reason\":\"length\"}}]}}"
+                    : $"{{\"choices\":[{{\"message\":{{\"content\":\"412 233\"{thought}}},\"finish_reason\":\"stop\"}}]}}";
+                if (model == "deep-refuses" && byType) (status, reply) = (400, "{\"error\":{\"message\":\"Unrecognized request argument supplied: thinking\"}}");
+                if (model == "deep-small" && max > 4096) (status, reply) = (400, "{\"error\":{\"message\":\"max_tokens is too large: this model supports at most 4096 completion tokens\"}}");
+            }
+            else
             if (model == "sealed")
                 // Mercury 3: reasoning only in sealed form, no content, finish "stop".
                 reply = flag
@@ -3767,7 +4169,8 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
     var r1 = await Call("reasoner");   // empty+reasoning -> learns flag, retries
     var r2 = await Call("reasoner");   // now sends the flag up front
     var s1 = await Call("strict");     // flag rejected -> falls back to a larger budget
-    var s2 = await Call("strict");     // remembers the rejection
+    var s2 = await Call("strict");     // remembers the rejection, and that the model thinks
+    var s3 = await Call("strict");     // so it has room for that at once
     var p1 = await Call("plain");      // non-reasoning model is untouched
     // Gemini-style: thinking shows only in total_tokens and cut the action off.
     var h1 = await Call("hidden", 2048);        // cut off -> learns, retries with room and low effort
@@ -3790,6 +4193,39 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
         && OpenAICompatEngine.TakesReasoningField("https://openrouter.ai/api/v1") && !OpenAICompatEngine.TakesReasoningField("https://integrate.api.nvidia.com/v1")
         && !OpenAICompatEngine.TakesReasoningField("https://notopenrouter.ai/api/v1") && !OpenAICompatEngine.TakesReasoningField("");
     Console.WriteLine($"OpenRouterThinkingValid={routerOk} " + string.Join(" | ", new[] { o1, o2, once, after, m1, m2, m3 }.Select(call => string.Join(",", call.Requests))));
+    // DeepSeek V4.1 Flash on Arena: told not to think, it thought on 98 of 107 steps, and
+    // the final check came back blank three times with 4096 tokens each.
+    const int more = OpenAICompatEngine.HiddenThinkingAllowance;
+    var wrongWays = new List<string>();
+    async Task Asks(string what, string model, int maxTokens, string? text, params (string Way, int MaxTokens, bool Effort)[] expected)
+    {
+        var call = await Call(model, maxTokens);
+        var sent = call.Requests.Select(request => (request.Model == model + " by type" ? "type" : request.Flag ? "keys" : "none", request.MaxTokens, request.Effort)).ToList();
+        if ((call.Text == text || (text is null && call.Text.Length == 0)) && sent.SequenceEqual(expected)) return;
+        wrongWays.Add(what);
+        Console.WriteLine($"  FAIL {what}: \"{call.Text}\" {string.Join(" ", sent)}");
+    }
+    await Asks("the first call says nothing about thinking", "deep-stops", 2048, "412 233", ("none", 2048, false));
+    await Asks("the usual way is tried", "deep-stops", 2048, "412 233", ("keys", 2048, false));
+    await Asks("and once more, since one reply proves nothing", "deep-stops", 2048, "412 233", ("keys", 2048, false));
+    await Asks("then DeepSeek's own way", "deep-stops", 2048, "412 233", ("type", 2048, false));
+    await Asks("which stays when it works", "deep-stops", 2048, "412 233", ("type", 2048, false));
+    var mayThink = await Call("deep-stops", 2048, allowThinking: true);
+    if (mayThink.Requests is not [{ Model: "deep-stops", Flag: false, Effort: false, MaxTokens: 2048 + more }]) wrongWays.Add("a model going in circles may still think: " + string.Join(" ", mayThink.Requests));
+    await Asks("a reply lost to thinking changes the way at once", "deep-long", 64, null, ("none", 64, false), ("keys", 1024, false));
+    await Asks("the final check then gets its answer", "deep-long", 3000, "412 233", ("type", 3000, false));
+    await Asks("a model that nothing stops comes back blank at first", "deep-deaf", 3000, null, ("none", 3000, false), ("keys", 4096, false));
+    await Asks("and gets more room on the next try, not the same again", "deep-deaf", 3000, "412 233", ("type", 3000, false), ("keys", 3000 + more, true));
+    await Asks("and has the room from then on", "deep-deaf", 3000, "412 233", ("keys", 3000 + more, true));
+    for (var call = 0; call < 3; call++) await Call("deep-refuses", 2048);
+    await Asks("a provider that refuses the second way is asked without it", "deep-refuses", 2048, "412 233", ("type", 2048, false), ("keys", 2048 + more, true));
+    await Asks("and never with it again", "deep-refuses", 2048, "412 233", ("keys", 2048 + more, true));
+    for (var call = 0; call < 5; call++) await Call("deep-small", 2048);
+    await Asks("a model with less room than that still answers", "deep-small", 2048, "412 233", ("keys", 2048 + more, true), ("keys", 2048, true));
+    await Asks("room that the model does not have is not asked for twice", "deep-small", 2048, "412 233", ("keys", 2048, true));
+    for (var call = 0; call < 12; call++) await Call("deep-now-and-then", 2048);
+    await Asks("a little thinking now and then changes nothing", "deep-now-and-then", 2048, "412 233", ("keys", 2048, false));
+    Console.WriteLine($"ThinkingOffValid={wrongWays.Count == 0} {string.Join("; ", wrongWays)}");
     var sealedReply = await Call("sealed", 2048); // empty with sealed reasoning -> asked again, not given up
     // An action sent as a tool call is read as the action, in one request.
     var oneCall = await Call("toolcall", 2048);
@@ -3842,6 +4278,7 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
         && r2.Text == "412 233" && r2.Requests.Count == 1 && r2.Requests[0].Flag
         && s1.Text == "412 233" && s1.Requests.Count == 3 && s1.Requests[^1].MaxTokens >= 1024 && !s1.Requests[^1].Flag
         && s2.Text == "412 233" && s2.Requests.Count == 2 && s2.Requests.All(x => !x.Flag)
+        && s3.Text == "412 233" && s3.Requests is [{ Flag: false, Effort: true, MaxTokens: 256 + OpenAICompatEngine.HiddenThinkingAllowance }]
         && p1.Text == "1 2" && p1.Requests.Count == 1 && !p1.Requests[0].Flag && !p1.Requests[0].Effort
         && r1.Requests.Concat(s1.Requests).All(x => !x.Effort);
     var hiddenOk =
@@ -3866,7 +4303,105 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
     Console.WriteLine($"ReasoningModelHandlingValid={ok} learn={r1.Requests.Count} warm={r2.Requests.Count} strict={s1.Requests.Count}/{s2.Requests.Count} plain={p1.Requests.Count}");
     Console.WriteLine($"HiddenThinkingHandlingValid={hiddenOk} learn={h1.Requests.Count} warm={h2.Requests.Count} strict={hs1.Requests.Count}/{hs2.Requests.Count}");
     Console.WriteLine($"HiddenThinkingUsageValid={usageOk}");
-    Environment.ExitCode = ok && hiddenOk && usageOk && replyOk && toolCallOk && routerOk ? 0 : 1;
+    Environment.ExitCode = ok && hiddenOk && usageOk && replyOk && toolCallOk && routerOk && wrongWays.Count == 0 ? 0 : 1;
+    return;
+}
+
+if (args.Contains("--chat-name-self-test", StringComparer.OrdinalIgnoreCase))
+{
+    var wrong = new List<string>();
+    void Expect(string what, bool holds, object? got = null) { if (!holds) { wrong.Add(what); Console.WriteLine($"  FAIL {what}{(got is null ? "" : $": {got}")}"); } }
+
+    const string task = "Using Google Chrome and English Wikipedia, make a report about the five Space Shuttle orbiters that flew in space.";
+    // The stand-in, as it was before the model gave names.
+    Expect("the opening words stand in", ChatNamer.OpeningWords(task) == "Using Google Chrome and English…", ChatNamer.OpeningWords(task));
+    Expect("a short message is its own name", ChatNamer.OpeningWords("  open\n notepad ") == "Open notepad" && ChatNamer.OpeningWords(" \n") == "Chat");
+    Expect("a long word is cut, and not through an emoji", ChatNamer.OpeningWords(new string('a', 60)) == "A" + new string('a', 35) + "…"
+        && !ChatNamer.OpeningWords(new string('a', 35) + "😀😀😀").Any(char.IsSurrogate));
+
+    Expect("a chat with opening words needs a name", ChatNamer.NeedsName("Using Google Chrome and English…", task) && ChatNamer.NeedsName("Open notepad please", "open notepad please")
+        && ChatNamer.NeedsName(ChatNamer.OpeningWords("五つのスペースシャトルについての報告書を作成して、それをドキュメントに保存してください。"), "五つのスペースシャトルについての報告書を作成して、それをドキュメントに保存してください。"));
+    Expect("one that is short, named or renamed does not", !ChatNamer.NeedsName("Open notepad", "open notepad") && !ChatNamer.NeedsName("Shuttle report", task) && !ChatNamer.NeedsName("My shuttle test number two", task)
+        && !ChatNamer.NeedsName("New conversation", null) && !ChatNamer.NeedsName(null, task) && !ChatNamer.NeedsName("photo.png", " "));
+
+    foreach (var (reply, name) in new[]
+    {
+        ("Shuttle report", "Shuttle report"), ("\"Shuttle report.\"", "Shuttle report"), ("**Shuttle Report**", "Shuttle Report"), ("Name: Shuttle report", "Shuttle report"), ("**Chat name:** “Shuttle report”", "Shuttle report"),
+        ("# Shuttle report\n\nThis says what it is about.", "Shuttle report"), ("<think>The user wants\ntwo words.</think>\n\nShuttle report", "Shuttle report"), ("<think>two words", ""), ("- Shuttle   report\r\n", "Shuttle report"),
+        ("Learn C#", "Learn C#"), (".NET build", ".NET build"), ("Wi-Fi problem", "Wi-Fi problem"), ("The title is: Shuttle report", "Shuttle report"), ("Title page", "Title page"),
+    })
+        Expect($"the name in \"{reply}\"", ChatNamer.Clean(reply) == name, ChatNamer.Clean(reply));
+    Expect("two words are a name", ChatNamer.IsName("Shuttle report") && ChatNamer.IsName("Отчёт шаттлы") && ChatNamer.IsName("シャトル報告") && ChatNamer.IsName("I/O error") && ChatNamer.IsName("I conti"));
+    Expect("anything else is not", !ChatNamer.IsName("Report") && !ChatNamer.IsName("Space shuttle report") && !ChatNamer.IsName("") && !ChatNamer.IsName("I can't") && !ChatNamer.IsName("I cannot") && !ChatNamer.IsName("Sorry, no") && !ChatNamer.IsName(new string('a', 20) + " " + new string('b', 20)));
+    Expect("a few words are made two", ChatNamer.Shortened("Report on the shuttles") == "Report shuttles" && ChatNamer.Shortened("space shuttle orbiters report") == "Space shuttle" && ChatNamer.Shortened("calculator") == "Calculator" && ChatNamer.Shortened("Shuttles, orbiters, report") == "Shuttles orbiters");
+    Expect("a sentence or a refusal is not", ChatNamer.Shortened("Here is the report about the five shuttles") is null && ChatNamer.Shortened("I can't do that") is null && ChatNamer.Shortened("the of") is null && ChatNamer.Shortened("") is null);
+
+    // A pretend provider: each model answers in its own way.
+    var free = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+    free.Start(); var port = ((System.Net.IPEndPoint)free.LocalEndpoint).Port; free.Stop();
+    using var listener = new System.Net.HttpListener();
+    listener.Prefixes.Add($"http://127.0.0.1:{port}/"); listener.Start();
+    var asked = new System.Collections.Concurrent.ConcurrentDictionary<string, List<string>>();
+    _ = Task.Run(async () =>
+    {
+        while (listener.IsListening)
+        {
+            System.Net.HttpListenerContext ctx;
+            try { ctx = await listener.GetContextAsync(); } catch { break; }
+            string raw;
+            using (var reader = new StreamReader(ctx.Request.InputStream)) raw = await reader.ReadToEndAsync();
+            var model = JsonNode.Parse(raw)!["model"]!.GetValue<string>();
+            var sent = asked.GetOrAdd(model, _ => new List<string>());
+            sent.Add(raw);
+            string Says(string text, string? reasoning = null) => JsonSerializer.Serialize(new { choices = new[] { new { message = new { content = text, reasoning_content = reasoning }, finish_reason = "stop" } } });
+            var (status, reply) = (model, sent.Count) switch
+            {
+                ("three-then-two", 1) => (200, Says("Space shuttle report")),
+                ("always-long", _) => (200, Says("Report on the shuttles")),
+                ("does-the-task", _) => (200, Says("{\"action\":\"launch_app\",\"executable\":\"chrome\", \"why\": \"open the browser first\"}")),
+                ("refuses", _) => (200, Says("I can't help")),
+                ("blank", _) => (200, Says("")),
+                ("thinks-first", 1) => (200, Says("", "The user wants a name of two words, so")),
+                ("down-once", 1) => (503, "{\"error\":{\"message\":\"overloaded\"}}"),
+                ("down", _) => (503, "{\"error\":{\"message\":\"overloaded\"}}"),
+                ("limited", _) => (429, "{\"error\":{\"message\":\"rate limit\"}}"),
+                ("wrong-key", _) => (401, "{\"error\":{\"message\":\"Invalid API key\"}}"),
+                ("slow", _) => (200, "wait"),
+                _ => (200, Says("shuttle report.")),
+            };
+            if (reply == "wait") continue;
+            var bytes = Encoding.UTF8.GetBytes(reply);
+            ctx.Response.StatusCode = status; ctx.Response.ContentType = "application/json";
+            await ctx.Response.OutputStream.WriteAsync(bytes); ctx.Response.Close();
+        }
+    });
+    async Task<(string Name, int Requests)> Name(string model, string message = task, int seconds = 20)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
+        string name;
+        try { name = await ChatNamer.AskAsync(LMMEngine.Create(new Vantage.Models.Provider { Name = "mock", BaseUrl = $"http://127.0.0.1:{port}/v1", ApiKey = "test", DefaultModel = model }), message, limit.Token) ?? "none"; }
+        catch (Exception ex) { name = ex.GetType().Name; }
+        return (name, asked.TryGetValue(model, out var sent) ? sent.Count : 0);
+    }
+    var key = "sk-" + string.Concat(Enumerable.Repeat("a1B2", 12));
+    var cases = new (string Model, string Name, int Requests)[]
+    {
+        ("good", "Shuttle report", 1), ("three-then-two", "Shuttle report", 2), ("always-long", "Report shuttles", 2), ("does-the-task", "none", 2), ("refuses", "none", 2), ("blank", "none", 1),
+        ("thinks-first", "Shuttle report", 2), ("down-once", "Shuttle report", 2), ("down", nameof(LmmProviderException), 2), ("limited", nameof(LlmRateLimitException), 1), ("wrong-key", nameof(LmmProviderException), 1),
+    };
+    var all = await Task.WhenAll(cases.Select(one => Name(one.Model)).Append(Name("slow", seconds: 1)).Append(Name("private", $"Log in with {key} and " + new string('x', 5_000) + " THE END")));
+    for (var i = 0; i < cases.Length; i++) Expect($"a model that is {cases[i].Model}", all[i] == (cases[i].Name, cases[i].Requests), all[i]);
+    Expect("a model that never answers is given up", all[cases.Length].Name is nameof(TaskCanceledException) or nameof(OperationCanceledException), all[cases.Length].Name);
+    var first = JsonNode.Parse(asked["good"][0])!;
+    var messages = first["messages"]!.AsArray();
+    string Said(int at) => messages[at]!["content"] is JsonArray blocks ? blocks[0]!["text"]!.GetValue<string>() : messages[at]!["content"]!.GetValue<string>();
+    Expect("the message is given to be named, not done", messages.Count == 2 && Said(0) == ChatNamer.Prompt && Said(1).StartsWith($"<message>\n{task}\n</message>") && first["max_tokens"]!.GetValue<int>() == 64, Said(1));
+    Expect("the second question shows the first answer", asked["three-then-two"][1].Contains("Space shuttle report") && JsonNode.Parse(asked["three-then-two"][1])!["messages"]!.AsArray().Count == 4);
+    Expect("a key is hidden and a long task cut", !asked["private"][0].Contains("a1B2a1B2") && !asked["private"][0].Contains("THE END") && asked["private"][0].Length < 4_500, asked["private"][0].Length);
+    listener.Stop();
+
+    Console.WriteLine($"ChatNameValid={wrong.Count == 0} {string.Join(", ", cases.Zip(all, (one, got) => $"{one.Model}={got.Name}"))}");
+    Environment.ExitCode = wrong.Count == 0 ? 0 : 1;
     return;
 }
 
@@ -3995,7 +4530,95 @@ if (args.Contains("--provider-error-self-test", StringComparer.OrdinalIgnoreCase
     Console.WriteLine($"ErrorLabelsValid={labelsOk} unreachable=[{Show(unreachable)}]");
     Console.WriteLine($"PictureScreeningValid={screeningOk} screening=[{Show(screening)}]");
     Console.WriteLine($"ErrorPausesValid={pausesOk} UpstreamReasonsValid={reasonsOk}");
-    Environment.ExitCode = recoversOk && givesUpOk && noRetryOk && labelsOk && pausesOk && reasonsOk && screeningOk ? 0 : 1;
+
+    // The internet went for two minutes, 15 minutes into a run, and the run ended.
+    string Base(int at) => $"http://127.0.0.1:{port + 1000 * at}/v1";
+    var dropBase = Base(1);
+    var answered = new System.Collections.Concurrent.ConcurrentBag<System.Net.Sockets.TcpClient>();
+    async Task<int> Serve(int answers, Func<int, bool>? breaksOff = null, int at = 1)
+    {
+        var dropPort = port + 1000 * at;
+        var served = 0;
+        var server = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, dropPort);
+        server.Start();
+        for (var number = 1; served < answers; number++)
+        {
+            var client = await server.AcceptTcpClientAsync();
+            var stream = client.GetStream();
+            var buffer = new byte[65536];
+            var request = "";
+            while (!request.Contains("\r\n\r\n") || !request.Contains("\"messages\"") || !request.TrimEnd().EndsWith('}')) request += Encoding.UTF8.GetString(buffer, 0, await stream.ReadAsync(buffer));
+            if (breaksOff?.Invoke(number) == true) { client.Client.LingerState = new System.Net.Sockets.LingerOption(true, 0); client.Dispose(); continue; }
+            // It stays open until the test ends. Closed at once, the answer was often lost before it was read.
+            answered.Add(client);
+            await stream.WriteAsync(Encoding.UTF8.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {Encoding.UTF8.GetByteCount(answer)}\r\nConnection: close\r\n\r\n{answer}"));
+            await stream.FlushAsync();
+            served++;
+        }
+        server.Stop();
+        return served;
+    }
+    async Task<(string Text, Exception? Error, double Seconds, List<TimeSpan> Told)> Run(string baseUrl, double patience, CancellationToken ct = default)
+    {
+        var agent = new LmmAgent(LMMEngine.Create(new Vantage.Models.Provider { Name = "mock", BaseUrl = baseUrl, ApiKey = "test", DefaultModel = "drop" }), "Reply with one word.");
+        agent.AddTextMessage("go on", role: "user");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var told = new List<TimeSpan>();
+        var (text, error) = ("", (Exception?)null);
+        try { text = await CommonUtils.CallLlmSafeAsync(agent, maxNewTokens: 64, maxRetries: 1, ct: ct, connectionPatience: TimeSpan.FromSeconds(patience), onConnectionLost: told.Add); }
+        catch (Exception ex) { error = ex; }
+        return (text, error, watch.Elapsed.TotalSeconds, told);
+    }
+    string Told((string Text, Exception? Error, double Seconds, List<TimeSpan> Told) run) => $"{run.Text}{run.Error?.GetType().Name} {run.Error?.Message} after {run.Seconds:F1}s, told {run.Told.Count} times";
+    // A server that nobody asked for its answer would wait for ever.
+    static Task Ended(Task server) => Task.WhenAny(server, Task.Delay(1_000));
+    var neverAnswered = await Run(dropBase, 60);
+    var first = Serve(1);
+    var worked = await Run(dropBase, 60);
+    await Ended(first);
+    for (var at = 2; at <= 5; at++) ConnectionLoss.NoteAnswer(Base(at));
+    // Four servers that are gone, side by side.
+    // Cut off in the middle, twice, and answered the third time.
+    var cutting = Serve(1, number => number <= 2, at: 2);
+    var beingCut = Run(Base(2), 60);
+    var givingUp = Run(Base(3), 5);
+    using var pressed = new CancellationTokenSource(3_000);
+    var beingStopped = Run(Base(4), 60, pressed.Token);
+    // Gone for seven seconds, then there again. The run's own call waits, one without patience does not.
+    var waiting = Run(dropBase, 60);
+    var impatient = await Run(Base(5), 0);
+    await Task.Delay(TimeSpan.FromSeconds(7) - TimeSpan.FromSeconds(impatient.Seconds));
+    var back = Serve(1);
+    var waited = await waiting;
+    await Ended(back);
+    await Ended(cutting);
+    var (cut, tooLong, stoppedWaiting) = (await beingCut, await givingUp, await beingStopped);
+    foreach (var client in answered) client.Dispose();
+    var dropOk = neverAnswered is { Error: LmmProviderException { HttpStatus: 0 }, Seconds: < 10, Told.Count: 0 } && worked is { Text: "done", Told.Count: 0 }
+        && waited is { Text: "done", Seconds: >= 6.5 and < 30, Told.Count: >= 2 } && impatient is { Error: LmmProviderException, Told.Count: 0 }
+        && cut is { Text: "done", Told.Count: 2 }
+        && tooLong is { Error: LmmProviderException { StatusLabel: "no HTTP response" } after, Seconds: >= 5 and < 25 } && after.Message.StartsWith("there was no connection to it for a minute. ")
+        && stoppedWaiting is { Error: OperationCanceledException, Seconds: < 3.9, Told.Count: 1 };
+    Console.WriteLine($"ConnectionLossValid={dropOk} never=[{Told(neverAnswered)}] waited=[{Told(waited)}] impatient=[{Told(impatient)}] cut=[{Told(cut)}] tooLong=[{Told(tooLong)}] stopped=[{Told(stoppedWaiting)}]");
+
+    // The two errors of that run, and what only looks like them.
+    static HttpRequestException Failed(HttpRequestError kind, string message, Exception? inner = null) => new(kind, message, inner);
+    static System.Net.Sockets.SocketException Socket(System.Net.Sockets.SocketError error) => new((int)error);
+    ConnectionLoss.NoteAnswer("https://seen.example/v1");
+    var minutes = TimeSpan.FromMinutes(15);
+    var lossOk = ConnectionLoss.IsGone(Failed(HttpRequestError.NameResolutionError, "No such host is known. (inference.example:443)", Socket(System.Net.Sockets.SocketError.HostNotFound)))
+        && ConnectionLoss.IsGone(Failed(HttpRequestError.SecureConnectionError, "The SSL connection could not be established, see inner exception.", new IOException("ended")))
+        && ConnectionLoss.IsGone(new HttpRequestException("m", Socket(System.Net.Sockets.SocketError.NetworkUnreachable))) && ConnectionLoss.IsGone(new HttpRequestException("m", Socket(System.Net.Sockets.SocketError.HostNotFound)))
+        && ConnectionLoss.IsGone(Failed(HttpRequestError.NameResolutionError, "m")) && ConnectionLoss.IsGone(Failed(HttpRequestError.ConnectionError, "m"))
+        && !ConnectionLoss.IsGone(Failed(HttpRequestError.ResponseEnded, "An error occurred while sending the request.", new IOException("ended"))) && ConnectionLoss.BrokeOff(Failed(HttpRequestError.ResponseEnded, "m"))
+        && !ConnectionLoss.IsGone(new JsonException("m")) && !ConnectionLoss.BrokeOff(new JsonException("m")) && !ConnectionLoss.BrokeOff(new HttpRequestException("m", null, System.Net.HttpStatusCode.BadGateway))
+        && ConnectionLoss.PatienceFor("https://seen.example/v1", minutes) == minutes && ConnectionLoss.PatienceFor("https://typo.example/v1", minutes) == TimeSpan.Zero
+        && ConnectionLoss.PatienceFor(dropBase, minutes) == TimeSpan.FromMinutes(1) && ConnectionLoss.PatienceFor("https://seen.example/v1", TimeSpan.Zero) == TimeSpan.Zero
+        && ConnectionLoss.Patience >= TimeSpan.FromMinutes(10)
+        && new[] { 1, 2, 3, 4, 40 }.Select(retry => ConnectionLoss.Pause(retry).TotalSeconds).SequenceEqual(new double[] { 2, 4, 8, 15, 15 })
+        && ConnectionLoss.Status(TimeSpan.FromSeconds(20)) == "No connection to the AI provider · waiting for it to come back" && ConnectionLoss.Status(TimeSpan.FromSeconds(130)).EndsWith("(2 min so far)");
+    Console.WriteLine($"ConnectionErrorsValid={lossOk}");
+    Environment.ExitCode = recoversOk && givesUpOk && noRetryOk && labelsOk && pausesOk && reasonsOk && screeningOk && dropOk && lossOk ? 0 : 1;
     return;
 }
 

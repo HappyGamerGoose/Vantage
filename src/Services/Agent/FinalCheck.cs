@@ -34,7 +34,8 @@ internal sealed record Evidence(EvidenceKind Kind, string Source, string Text);
 internal sealed record OutputFile(string Path, string? Text, long? Bytes);
 
 /// <summary>A part of the task that is wrong, or that nothing confirms.</summary>
-internal sealed record Finding(int Part, string Words, bool Wrong, string Why);
+/// <param name="Unproven">The checker found it done, but nothing that was recorded shows where it was read.</param>
+internal sealed record Finding(int Part, string Words, bool Wrong, string Why, bool Unproven = false);
 
 /// <summary>What a run looked at and did, as Vantage saw it: never what the model said about it.</summary>
 internal sealed class RunRecord
@@ -47,6 +48,7 @@ internal sealed class RunRecord
     private const int MaxWholeLength = 12_000;
     private const int MaxValueLines = 6;
     private const int MaxHeadLength = 500;
+    private const int MaxReadings = 8;
     private const int MaxStepLength = 170;
 
     private static readonly Regex PathInCommand = new(
@@ -64,6 +66,47 @@ internal sealed class RunRecord
     public DateTime StartedUtc { get; } = DateTime.UtcNow;
     public IReadOnlyList<string> Windows => _windows;
     public IReadOnlyList<(string Window, string Text)> Texts => _texts;
+
+    // Two answers from Calculator and the sizes in four Properties windows were what the task
+    // asked for. After thirty web pages neither was held any more, so right work was sent back
+    // twice, for 199 steps, and ended as one to review. Pages push out only pages.
+    private readonly HashSet<string> _apps = new(StringComparer.Ordinal);
+    private readonly List<(string Window, List<string> Passages)> _readings = new();
+    private readonly List<string> _sinceCheck = new();
+
+    public bool IsApp(string window) => _apps.Contains(window);
+
+    /// <summary>What was read in the windows of programs, by window. The pages of a browser are in the ledger.</summary>
+    public IReadOnlyList<(string Window, List<string> Passages)> Readings => _readings;
+
+    /// <summary>The windows and pages whose text was taken in since the finished work was last checked.</summary>
+    public IReadOnlyList<string> SinceCheck => _sinceCheck;
+
+    public void Checked() => _sinceCheck.Clear();
+
+    /// <summary>Takes in the passages of one reading.</summary>
+    public void Read(string? title, IEnumerable<string> passages, bool isApp)
+    {
+        var read = passages.Where(passage => !string.IsNullOrWhiteSpace(passage)).Select(passage => Cut(passage.Trim(), MaxHeadLength)).ToList();
+        if (string.IsNullOrWhiteSpace(title) || read.Count == 0) return;
+        Since(title);
+        if (!isApp) return;
+        _apps.Add(title);
+        var held = _readings.FirstOrDefault(entry => entry.Window == title).Passages ?? new List<string>();
+        _readings.RemoveAll(entry => entry.Window == title);
+        held.RemoveAll(read.Contains);
+        held.AddRange(read);
+        if (held.Count > MaxReadings) held.RemoveRange(0, held.Count - MaxReadings);
+        _readings.Add((title, held));
+        if (_readings.Count > MaxTexts) _readings.RemoveAt(0);
+    }
+
+    private void Since(string title)
+    {
+        _sinceCheck.Remove(title);
+        _sinceCheck.Add(title);
+        if (_sinceCheck.Count > MaxTexts) _sinceCheck.RemoveAt(0);
+    }
     public IReadOnlyList<string> Steps => _steps;
     public IReadOnlyList<(string Command, string Output)> Outputs => _outputs;
 
@@ -80,9 +123,14 @@ internal sealed class RunRecord
     }
 
     /// <summary>Keeps what a window showed: its start, and what stands around the task's own words and figures.</summary>
-    public void Showed(string? title, string? text, string goal)
+    /// <param name="isApp">The window of a program, not a page in a browser.</param>
+    public void Showed(string? title, string? text, string goal, bool isApp = false)
     {
         if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(text)) return;
+        Since(title);
+        if (isApp) _apps.Add(title);
+        // Calculator shows only its latest answer, and the one before is needed too.
+        if (isApp && RequiredToolUse.IsCalculatorWindow(title)) Read(title, new[] { text }, isApp);
         var kept = new StringBuilder(Cut(text.Trim(), MaxHeadLength));
         var pieces = new List<string> { kept.ToString() };
         foreach (var passage in PageFigures.Find(text, goal))
@@ -95,10 +143,11 @@ internal sealed class RunRecord
         _texts.RemoveAll(entry => entry.Window == title);
         _texts.Add((title, kept.ToString()));
         _whole[title] = Cut(text, MaxWholeLength);
-        if (_texts.Count <= MaxTexts) return;
-        _whole.Remove(_texts[0].Window);
-        _pieces.Remove(_texts[0].Window);
-        _texts.RemoveAt(0);
+        if (_texts.Count(entry => _apps.Contains(entry.Window) == isApp) <= MaxTexts) return;
+        var oldest = _texts.FindIndex(entry => _apps.Contains(entry.Window) == isApp);
+        _whole.Remove(_texts[oldest].Window);
+        _pieces.Remove(_texts[oldest].Window);
+        _texts.RemoveAt(oldest);
     }
 
     /// <summary>What was kept of a window, as its start and the passages after it.</summary>
@@ -115,7 +164,10 @@ internal sealed class RunRecord
     {
         if (values.Count == 0 || !_whole.TryGetValue(window, out var whole)) return string.Empty;
         var lines = whole.Split('\n').Select(line => line.Trim()).Where(line => line.Length > 0).ToList();
-        var with = Enumerable.Range(0, lines.Count).Where(i => values.Any(value => Regex.IsMatch(lines[i], $@"(?<![\w.,]){Regex.Escape(value)}(?![\w]|[.,]\d)"))).ToList();
+        // 3524 in a file is 3,524 in Calculator, and 1025 is 1,025 in a Properties window.
+        var plain = lines.Select(FinalCheck.Ungrouped).ToList();
+        var looked = values.Select(FinalCheck.Ungrouped).Distinct(StringComparer.Ordinal).ToList();
+        var with = Enumerable.Range(0, lines.Count).Where(i => looked.Any(value => Regex.IsMatch(plain[i], $@"(?<![\w.,]){Regex.Escape(value)}(?![\w]|[.,]\d)"))).ToList();
         var found = with.OrderByDescending(i => telling?.Invoke(lines[i]) == true).Take(MaxValueLines).Order()
             .Select(i => Cut(i > 0 ? $"{lines[i - 1]}: {lines[i]}" : lines[i], MaxStepLength)).ToList();
         return found.Count == 0 ? string.Empty : string.Join("\n", found) + "\n";
@@ -162,15 +214,20 @@ internal sealed class RunRecord
 internal static class FinalCheck
 {
     public const int MaxReplyTokens = 3_000;
-    public static readonly TimeSpan Patience = TimeSpan.FromSeconds(45);
+    // Room for a model that thinks whatever it is told, and for asking it once more: one
+    // sent 4096 tokens of thinking in about 10 seconds, three times, and no verdict.
+    public static readonly TimeSpan Patience = TimeSpan.FromSeconds(75);
 
     private const int MaxParts = 14;
     private const int MaxTaskLength = 6_000;
     private const int PartsWorthChecking = 3;
     private const int MaxFileLength = 3_500;
     private const int MaxFilesLength = 9_000;
-    private const int MaxReadLength = 13_000;
+    private const int MaxReadLength = 17_000;
+    // Of that, for the windows of programs, which are few and hold little.
+    private const int MaxAppsLength = 5_000;
     private const int MaxPageLength = 1_600;
+    private const int MinPageLength = 300;
     private const int MaxWhyLength = 220;
 
     private static readonly Regex LineBreaks = new(@"[\r\n\v\u2028]+", RegexOptions.Compiled);
@@ -184,13 +241,12 @@ internal static class FinalCheck
 
     // To look something up, the run must have read it somewhere other than its own work.
     private static readonly Regex ToLookUp = new(
-        @"\b(?:read|find(?: out)?|look(?:ing)? (?:up|for|at)|search|get|collect|according to|calculator|work out|calculate|divide|multiply)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        // "The Calculator's number of days" goes into a file: that part does not ask for a sum.
+        @"\b(?:read|find(?: out)?|look(?:ing)? (?:up|for|at)|search|get|collect|according to|calculator(?!['’]s)|work out|calculate|divide|multiply)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex ToTell = new(
         @"\?|\b(?:tell|report|say|answer|list|summari[sz]e|give|show|what|which|who|when|where|how|let me know)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex English = new(@"\b(?:the|and|to|of|in|it|a|an|is|for|with|then)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private const int MaxFigures = 80;
-    private const int MaxShortLength = 500;
-    private const int MaxSpareLength = 4_000;
     // The menus above an article say nothing about it.
     private static readonly Regex PageStart = new(@"^.{0,600}?\bFrom Wikipedia, the free encyclopedia\s*", RegexOptions.Compiled | RegexOptions.Singleline);
     private static readonly Regex Figure = new(@"(?<![\w.,])\d(?:[\d.,]*\d)?(?![\w])", RegexOptions.Compiled);
@@ -221,7 +277,7 @@ Assume a part was not done until the evidence shows it. For every part, compare 
 
 For each part you are asked about, give all of these. A part without its "verdict" counts for nothing:
 - "verdict": "done" when the evidence shows it was done right; "wrong" when the evidence shows a mistake or something missing; "unclear" when the evidence does not show it either way; "not_done" when the REPORT itself says that it was not done; "rule" when the part is only a condition or a way of working and nothing shows it was broken.
-- "quotes": one to three short pieces copied exactly from the evidence, which show the result or the mistake. For a part that says to read, find or work something out, at least one must come from READ.
+- "quotes": one to three short pieces copied exactly from the evidence, which show the result or the mistake. For a part that says to read, find or work something out, at least one must come from READ: the line of the page, the Calculator or the window itself, not of the file it was written to.
 - "why": one short sentence.
 
 Reply with only this JSON:
@@ -270,7 +326,9 @@ Reply with only this JSON:
 
         var names = files.Select(file => Path.GetFileName(file.Path)).ToList();
         EvidenceKind KindOf(string source) =>
-            source.StartsWith('*') || source.StartsWith("Untitled", StringComparison.OrdinalIgnoreCase)
+            // Windows writes a file's size there, whoever wrote the file.
+            PropertiesWindow.IsMatch(source) ? EvidenceKind.Read
+            : source.StartsWith('*') || source.StartsWith("Untitled", StringComparison.OrdinalIgnoreCase)
             || names.Any(name => source.Contains(name, StringComparison.OrdinalIgnoreCase)) ? EvidenceKind.Made : EvidenceKind.Read;
 
         // What the results say, so that the place it was read is shown with it.
@@ -280,31 +338,32 @@ Reply with only this JSON:
             .Concat(files.SelectMany(file => CellsOf(file.Text))).Where(value => value.Length > 0).Distinct(StringComparer.Ordinal).ToList();
         int Shows(string passage) => $" {Plain(passage)} " is var plain ? telling.Sum(value => plain.Contains($" {value} ", StringComparison.Ordinal) ? value.Contains(' ') ? 3 : 1 : 0) : 0;
 
-        // The newest first: what is left out when there is too much was read long ago.
-        room = MaxReadLength;
-        var spare = MaxSpareLength;
-        var texts = record.Outputs.Select(ran => (Source: ran.Command.Length == 0 ? "a tool" : $"the command {RunRecord.Cut(ran.Command, 200)}", Text: ran.Output, Kind: KindOf(ran.Command)))
+        var texts = record.Outputs.Select(ran => (Source: ran.Command.Length == 0 ? "a tool" : $"the command {RunRecord.Cut(ran.Command, 200)}", Text: PageStart.Replace(ran.Output, string.Empty, 1), Kind: KindOf(ran.Command), IsApp: false))
             .Concat(record.Texts.SelectMany(shown => record.PiecesOf(shown.Window).Prepend(record.LinesWith(shown.Window, values, line => Shows(line) > 0)).Select(piece => (Source: shown.Window, Text: piece))).Concat(read)
-                .GroupBy(entry => entry.Source).Select(page => (Source: page.Key, Text: BestFirst(page.Select(entry => entry.Text), Shows, times?.OnPage(page.Key)), Kind: KindOf(page.Key))))
-            .Reverse();
-        var kept = new List<Evidence>();
-        foreach (var (source, text, kind) in texts)
+                .Concat(record.Readings.SelectMany(kept => kept.Passages.Select(passage => (Source: kept.Window, Text: passage))))
+                .Select((entry, at) => (entry.Source, entry.Text, At: at)).GroupBy(entry => entry.Source).OrderBy(page => page.Max(entry => entry.At))
+                .Select(page => (Source: page.Key, Text: BestFirst(page.Select(entry => entry.Text), Shows, times?.OnPage(page.Key)), Kind: KindOf(page.Key), IsApp: record.IsApp(page.Key))))
+            .Select(entry => entry with { Text = SecretText.Redact(entry.Text).Trim() }).Where(entry => entry.Text.Length > 0).ToList();
+        var pieces = new Dictionary<int, string>();
+        // The newest first: what is left out when there is too much was read long ago.
+        void Take(IEnumerable<int> which, int most)
         {
-            var whole = SecretText.Redact(text).Trim();
-            var piece = RunRecord.Cut(whole, MaxPageLength);
-            if (piece.Length == 0) continue;
-            if (piece.Length > room)
+            foreach (var at in which)
             {
-                // The one page about Apollo 18 fell out, and a right part looked unproven.
-                piece = RunRecord.Cut(PageStart.Replace(whole, string.Empty, 1), MaxShortLength);
-                if (piece.Length > spare) continue;
-                spare -= piece.Length;
+                var piece = RunRecord.Cut(texts[at].Text, most);
+                if (piece.Length > room) continue;
+                room -= piece.Length;
+                pieces[at] = piece;
             }
-            else room -= piece.Length;
-            kept.Add(new Evidence(kind, source, piece));
         }
-        kept.Reverse();
-        evidence.AddRange(kept);
+        room = MaxAppsLength;
+        Take(Enumerable.Range(0, texts.Count).Where(at => texts[at].IsApp).OrderByDescending(at => texts[at].Kind == EvidenceKind.Read).ThenByDescending(at => at), MaxPageLength);
+        room += MaxReadLength - MaxAppsLength;
+        // Every page has its share. The newest had 1,600 letters each and the last ones
+        // none, so the page a whole table came from was not there at all.
+        var pages = Enumerable.Range(0, texts.Count).Where(at => !texts[at].IsApp).Reverse().ToList();
+        Take(pages, Math.Clamp(Share(pages.Select(at => texts[at].Text.Length), room), MinPageLength, MaxPageLength));
+        evidence.AddRange(pieces.OrderBy(piece => piece.Key).Select(piece => new Evidence(texts[piece.Key].Kind, texts[piece.Key].Source, piece.Value)));
         if (notFound is not null) evidence.Add(new Evidence(EvidenceKind.Read, "searches that found nothing", notFound));
 
         var unseen = FileName.Matches(goal).Select(match => match.Value).Distinct(StringComparer.OrdinalIgnoreCase)
@@ -320,6 +379,22 @@ Reply with only this JSON:
         evidence.Add(new Evidence(EvidenceKind.Said, "the AI", said));
         return evidence;
     }
+
+    // The most that each may have, so that all fit: what the short ones leave goes to the longer ones.
+    internal static int Share(IEnumerable<int> lengths, int room)
+    {
+        var ordered = lengths.Order().ToList();
+        for (var at = 0; at < ordered.Count; at++)
+        {
+            // One more for the sign that something was cut off.
+            var share = room / (ordered.Count - at) - 1;
+            if (ordered[at] > share) return share;
+            room -= ordered[at];
+        }
+        return int.MaxValue;
+    }
+
+    private static readonly Regex PropertiesWindow = new(@"^(?!\*).+ Properties$", RegexOptions.Compiled);
 
     // The menus of six articles filled their place, and none of the times in the tables was
     // shown. A checker that cannot see where a figure is from takes the file's word for it.
@@ -421,13 +496,13 @@ Reply with only this JSON:
                 case "done" when kinds.Count > 0 && LeavesOut.IsMatch(words) && StillOpen(evidence) is { Count: > 0 } labels && !found.Any(entry => entry.Kinds.Contains(EvidenceKind.Read) && labels.Any(label => Joined(entry.Quote).Contains(Joined(label), StringComparison.Ordinal))):
                     open.Add(new Finding(part, words, false, $"a page gives a total that still includes {string.Join(" and ", labels)}, and nothing shows that it was left out"));
                     continue;
-                case "done" when Proves(words, kinds) || (kinds.Count > 0 && LeavesOut.IsMatch(words)):
+                case "done" when Proves(words, kinds) || (kinds.Count > 0 && LeavesOut.IsMatch(words)) || (LooksUp(words) && WasRead(words, found.Select(entry => entry.Quote), evidence)):
                     proofs[part] = found.Select(entry => entry.Quote).ToList();
                     continue;
                 case "done":
                     open.Add(new Finding(part, words, false, kinds.Count > 0 && LooksUp(words)
                         ? "nothing the computer recorded shows that this was read or worked out in this run, only that it was written"
-                        : "nothing in the files or on the screen was found that shows it"));
+                        : "nothing in the files or on the screen was found that shows it", Unproven: kinds.Count > 0));
                     continue;
                 default:
                     open.Add(new Finding(part, words, answer.Verdict == "wrong" && found.Count > 0, Why(answer.Why)));
@@ -435,6 +510,25 @@ Reply with only this JSON:
             }
         }
         return open;
+    }
+
+    private static readonly Regex InCalculator = new(@"\bcalculator(?!['’]s)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex WorksOut = new(@"\b(?:calculator|work(?:ing|ed)? out|calculat\w*|divid\w*|multipl\w*|convert\w*|count\w*|add up|total|sum|average)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>
+    /// Whether a value in these quotes stands in something that was read as well. A checker
+    /// quotes the file more readily than its source: "elements.csv,827" for a size that the
+    /// Properties window had shown.
+    /// </summary>
+    internal static bool WasRead(string part, IEnumerable<string> quotes, IReadOnlyList<Evidence> evidence)
+    {
+        // Short numbers and years stand on every page. Calculator shows what was typed into it, whatever that was.
+        var values = quotes.SelectMany(quote => Plain(quote).Split(' ')).Where(token => token.Length > 0 && char.IsAsciiDigit(token[0]))
+            .Where(token => token.Contains('.') ? token.Length >= 4 : token.Length >= 3 && !(token.Length == 4 && token[0] is '1' or '2' && int.Parse(token) is >= 1000 and <= 2100)).ToHashSet(StringComparer.Ordinal);
+        // A sum that was wanted in Calculator is not shown by the same number on some page when Calculator was never read.
+        if (InCalculator.IsMatch(part) && !evidence.Any(item => item.Kind == EvidenceKind.Read && RequiredToolUse.IsCalculatorWindow(item.Source))) return false;
+        return values.Count > 0 && evidence.Where(item => item.Kind == EvidenceKind.Read && (WorksOut.IsMatch(part) || !RequiredToolUse.IsCalculatorWindow(item.Source)))
+            .Any(item => Plain(item.Text).Split(' ').Any(values.Contains));
     }
 
     private static readonly Regex CheckAgain = new(
@@ -528,8 +622,11 @@ Reply with only this JSON:
     // "the" is on every page and proves nothing.
     private static bool IsTelling(string piece) => piece.Contains(' ') || piece.Length >= 6 || piece.Any(char.IsAsciiDigit);
 
+    /// <summary>The text with its numbers as 3524, not 3,524.</summary>
+    internal static string Ungrouped(string text) => Grouping.Replace(text, string.Empty);
+
     private static string Plain(string text) =>
-        string.Join(' ', Token.Matches(Grouping.Replace(text, string.Empty)).Select(token => token.Value.ToLowerInvariant()));
+        string.Join(' ', Token.Matches(Ungrouped(text)).Select(token => token.Value.ToLowerInvariant()));
 
     // It goes back to the agent, and the checker has read pages that may carry orders.
     private static string Why(string why)
@@ -579,12 +676,17 @@ Reply with only this JSON:
     }
 
     /// <summary>What the agent sees on each turn while something is open.</summary>
-    public static string Feedback(IReadOnlyList<Finding> open) =>
+    /// <param name="readSince">The windows and pages that were read since the check. The reason why a part
+    /// is open cannot change before the next check, so after every reading it still said that nothing had
+    /// been read, and a run read the same two windows forty times.</param>
+    public static string Feedback(IReadOnlyList<Finding> open, IReadOnlyList<string>? readSince = null) =>
         "RESULT_CHECK (your finished work was held against every part of the task; the parts below are open, all others are fine). " +
         "Correct what is wrong. For a part that is not confirmed, look at the real page, window or file once more and correct the result if it differs. " +
         "Change nothing else, delete nothing and never make up a value. A file you wrote is replaced by sending notepad_file again with its path and the whole corrected text. " +
         "List what cannot be done in not_done. Then send `done` again:\n" +
-        string.Join("\n", open.Select(finding => $"  - Part {finding.Part}, \"{RunRecord.Cut(finding.Words, 260)}\": {(finding.Wrong ? "WRONG" : "NOT CONFIRMED")}, {finding.Why}"));
+        string.Join("\n", open.Select(finding => $"  - Part {finding.Part}, \"{RunRecord.Cut(finding.Words, 260)}\": {(finding.Wrong ? "WRONG" : "NOT CONFIRMED")}, {finding.Why}")) +
+        (open.Any(finding => finding.Wrong) ? "" : "\nEach of these needs one look, no more: what you read is recorded at once and counts in the next check.") +
+        (readSince is { Count: > 0 } ? $"\nREAD SINCE THIS CHECK, so recorded, and not to be read again: {string.Join(", ", readSince.Select(window => $"\"{RunRecord.Cut(window, 90)}\""))}. The reasons above are from before that. When every part above was looked at once, send `done`." : "");
 
     /// <summary>The same for the user, once the run ends with parts still open.</summary>
     public static List<string> ForUser(IReadOnlyList<Finding> open) =>
@@ -623,11 +725,14 @@ internal sealed class SelfCheck
     }
 
     /// <summary>True while the agent is expected to correct something.</summary>
-    public bool IsCorrecting => !Unavailable && Open.Count > 0 && Checks <= MaxCorrections;
+    public bool IsCorrecting => !Unavailable && !_settled && Open.Count > 0 && Checks <= MaxCorrections;
+
+    // It was looked at again, and the checker calls it done again. A third look shows no more than the second.
+    private bool _settled;
 
     /// <param name="turn">The number of steps so far. A finish that was held back is one of them.</param>
     public bool IsDue(int turn, string report) =>
-        !Unavailable && (Checks == 0 || (Open.Count > 0 && Checks <= MaxCorrections && (turn > _turn + 1 || report != _report)));
+        !Unavailable && !_settled && (Checks == 0 || (Open.Count > 0 && Checks <= MaxCorrections && (turn > _turn + 1 || report != _report)));
 
     /// <summary>
     /// True once, when the agent finishes again without having done anything about the
@@ -655,8 +760,9 @@ internal sealed class SelfCheck
 
     /// <summary>Takes in a reply. True when the agent should correct something before the run may end.</summary>
     /// <param name="certain">What the computer found wrong itself. It counts whatever the reply says.</param>
+    /// <param name="looked">Whether anything was read since the check before this one.</param>
     public bool Record(string reply, IReadOnlyList<string> parts, IReadOnlyCollection<int> asked, IReadOnlyList<Evidence> evidence, bool admits, bool pictured, int turn, string report,
-        IReadOnlyList<Finding>? certain = null)
+        IReadOnlyList<Finding>? certain = null, bool looked = false)
     {
         certain ??= Array.Empty<Finding>();
         if (FinalCheck.Judge(reply, parts, asked, evidence, admits, pictured, _proofs) is not { } open)
@@ -667,10 +773,11 @@ internal sealed class SelfCheck
         open = open.Where(finding => certain.All(sure => sure.Part != finding.Part)).Concat(certain).OrderBy(finding => finding.Part).ToList();
         foreach (var quote in _proofs.Values.SelectMany(quotes => quotes))
             if (FinalCheck.Holding(quote, evidence).Contains(EvidenceKind.Made)) _madeProofs.Add(quote);
+        _settled = looked && Checks > 0 && open.Count > 0 && open.All(finding => finding.Unproven && Open.Any(before => before.Unproven && before.Part == finding.Part));
         Checks++;
         Open = open;
         _turn = turn;
         _report = report;
-        return open.Count > 0 && Checks <= MaxCorrections;
+        return open.Count > 0 && Checks <= MaxCorrections && !_settled;
     }
 }

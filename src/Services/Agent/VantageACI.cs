@@ -348,6 +348,9 @@ public sealed class VantageACI
     {
         /// <summary>The address, when read_pages opened the page.</summary>
         public string? Url { get; init; }
+
+        /// <summary>The words that are not on the page, when its opening sentence was given for them.</summary>
+        public IReadOnlyList<string> Instead { get; init; } = Array.Empty<string>();
     }
 
     /// <summary>Everything the last action read, in order. A batch can read several pages.</summary>
@@ -413,14 +416,28 @@ public sealed class VantageACI
         _lastReadText = "";
         var result = await ReadFrontWindowAsync(action, searches);
         var (excerpts, resumed) = (LastReadExcerpts, _lastReadResumed);
-        _reads.Add(new TextRead(LastReadTitle, _lastReadText, ForegroundWindowProbe.Read().IsBrowser, excerpts, LastReadUnavailable, result.Outcome == ActionOutcome.Success,
-            LaunchIsUp || !action.GetBool("just_opened", false), searches,
-            word => resumed.Contains(word.Trim().ToLowerInvariant()) || excerpts.Any(excerpt => excerpt.Contains(word.Trim(), StringComparison.OrdinalIgnoreCase)))
+        bool Has(string word) => resumed.Contains(word.Trim().ToLowerInvariant()) || excerpts.Any(excerpt => excerpt.Contains(word.Trim(), StringComparison.OrdinalIgnoreCase));
+        var isBrowser = ForegroundWindowProbe.Read().IsBrowser;
+        var loaded = LaunchIsUp || !action.GetBool("just_opened", false);
+        // What the page is about, with its dates, mostly stands in its first sentence, in other words.
+        var missing = isBrowser && loaded ? searches.Where(word => word.Trim().Length > 0 && !Has(word)).Distinct(StringComparer.OrdinalIgnoreCase).ToList() : new List<string>();
+        var opening = missing.Count > 0 ? PageOpening.Of(_lastReadText, FactLedger.PageLabel(LastReadTitle)) : null;
+        if (opening is not null)
+        {
+            LastReadExcerpts = excerpts.Contains(opening) ? excerpts : excerpts.Append(opening).ToList();
+            result = result with { Description = $"{result.Description} {NotOnIt(missing)}" };
+        }
+        _reads.Add(new TextRead(LastReadTitle, _lastReadText, isBrowser, LastReadExcerpts, LastReadUnavailable, result.Outcome == ActionOutcome.Success,
+            loaded, searches, word => Has(word) || PageOpening.Answers(word, opening))
         {
             Url = action.GetString("page_url"),
+            Instead = opening is null ? Array.Empty<string>() : missing,
         });
         return result;
     }
+
+    private static string NotOnIt(IReadOnlyList<string> words) =>
+        $"{string.Join(", ", words.Select(word => $"\"{word.Trim()}\""))} {(words.Count == 1 ? "is" : "are")} not on this page, so its opening sentence is in TEXT_READ: it may say the same in other words, such as a birth date in brackets after the name.";
 
     private async Task<ActionResult> ReadFrontWindowAsync(AgentAction action, List<string> searches)
     {
@@ -491,7 +508,7 @@ public sealed class VantageACI
                 $"read_text found {LastReadExcerpts.Count} passage(s) in \"{readName}\"" +
                 (byOcr ? " by OCR from the window's pixels, so check that each character makes sense" : "") +
                 "; they are in TEXT_READ" +
-                (moreMatches ? ". There are more matches: send the same read_text again for the next ones, or search a more specific word." : "") +
+                (moreMatches ? ". There are more matches: send the same read_text again for the next ones, or search a more specific word." : ". There are no more on it") +
                 (LastReadUnavailable ? ". The window exposes nothing else, so any other value can only come from the screenshot: pass `unconfirmed: true` when typing one, and the run will be reported as needing review." : ""));
         }
         return new ActionResult(ActionOutcome.Success, resumed
@@ -1494,11 +1511,14 @@ public sealed class VantageACI
             s.Length <= max ? s : s.Substring(0, max / 2) + "\n…[truncated]…\n" + s.Substring(s.Length - max / 2);
         var outTrunc = HeadTail(r.StdOut, 800);
         var errTrunc = HeadTail(r.StdErr, 400);
-        var pwshNote = $"{ShellDialect.ResultPrefix}_exit={r.ExitCode}\nout:\n{outTrunc}\nerr:\n{errTrunc}".Trim();
+        // An empty answer looked like none, and the same empty folder was listed four times.
+        var nothing = r.ExitCode == 0 && r.StdOut.Trim().Length == 0 && r.StdErr.Trim().Length == 0 ? ShellDialect.NothingPrinted(command) : null;
+        var pwshNote = $"{ShellDialect.ResultPrefix}_exit={r.ExitCode}\nout:\n{(nothing is null ? outTrunc : $"({nothing})")}\nerr:\n{errTrunc}".Trim();
         AddNote(pwshNote, FactLedger.WithoutEchoedValues(pwshNote, command));
         var timedOut = r.StdErr.Contains("[timeout after", StringComparison.Ordinal);
         var summary = $"{ShellDialect.ResultPrefix} exit={r.ExitCode} out={outTrunc.Length}ch err={errTrunc.Length}ch";
         if (timedOut) summary += $" (timed out after {timeoutSeconds}s; retry with a larger timeout_seconds)";
+        else if (nothing is not null) summary += $": {nothing}";
         else if (r.ExitCode != 0 && errTrunc.Length > 0) summary += $": {errTrunc.Trim().Split('\n')[0].Trim()}";
         return new ActionResult(r.ExitCode == 0 ? ActionOutcome.Success : ActionOutcome.Failed, summary);
     }
@@ -1637,7 +1657,60 @@ public sealed class VantageACI
     private const int SaveDialogMs = 4000;
     private const int SavedMs = 6000;
 
-    private static string PlainLines(string text) => text.Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd('\n');
+    private static string PlainLines(string text) => DocumentWriter.PlainLines(text);
+
+    /// <summary>The Notepad window a document is written in.</summary>
+    private sealed class NotepadDesk(IntPtr window) : IDocumentDesk
+    {
+        private readonly Stopwatch _watch = Stopwatch.StartNew();
+        public long ElapsedMs => _watch.ElapsedMilliseconds;
+        public bool InFront => Vantage.Common.NativeInterop.GetForegroundWindow() == window;
+        public Task<string?> ReadAsync(int maxLength) => PageTextReader.FocusedTextAsync(window, maxLength, FocusReadBudget);
+        public bool Replace(string text, bool holdsText) => InFront && EditControl.ReplaceAll(EditControl.In(window), text, holdsText);
+        public async Task TypeAsync(string text, CancellationToken ct) => await WindowsAppManager.TypeTextAsync(text, 0, ct);
+        public Task ClearAsync() => ClearFocusedFieldAsync();
+        public Task WaitAsync(int ms, CancellationToken ct) => Task.Delay(ms, ct);
+    }
+
+    private static async Task<WrittenDocument> WriteInNotepadAsync(IntPtr window, string text, bool holdsText, CancellationToken ct)
+    {
+        var watch = Stopwatch.StartNew();
+        var written = await DocumentWriter.WriteAsync(new NotepadDesk(window), text, holdsText, ct);
+        var noticed = !written.Complete || !written.AtOnce || await ShowsUnsavedAsync(ct);
+        if (!noticed && Vantage.Common.NativeInterop.GetForegroundWindow() == window)
+        {
+            // Notepad saves only what it knows has changed. A digit ends no word, so none is corrected for it.
+            await WindowsAppManager.TypeTextAsync("1", 0, ct);
+            WindowsAppManager.PressKey("backspace");
+            await ShowsUnsavedAsync(ct);
+        }
+        CommonUtils.LogDiagnostic("notepad-written", $"chars={text.Length} complete={written.Complete} at_once={written.AtOnce} noticed={noticed} typed={written.TimesTyped} holds={written.Holds?.Length ?? -1} elapsed={watch.ElapsedMilliseconds}ms");
+        return written;
+    }
+
+    /// <summary>Waits for the star in front of the title that marks a document with changes.</summary>
+    private static async Task<bool> ShowsUnsavedAsync(CancellationToken ct)
+    {
+        for (var look = 0; look < 10; look++)
+        {
+            if (ForegroundWindowProbe.Read().Title.StartsWith('*')) return true;
+            await Task.Delay(60, ct);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Writes a long text that is typed into Notepad the same way, when it is to be all the
+    /// document holds. Null when it is not that, so that it is typed where the caret is.
+    /// </summary>
+    private static async Task<WrittenDocument?> WriteLongTextAsync(string text, bool overwrite, CancellationToken ct)
+    {
+        if (text.Length <= DocumentWriter.PieceLength) return null;
+        if (WindowsAppManager.GetFrontmostApp() is not { } front || !front.ProcessName.Equals("notepad", StringComparison.OrdinalIgnoreCase) || SavedFileTitle.IsSaveDialog(front.Window.Title)) return null;
+        if (await PageTextReader.FocusedTextAsync(front.Window.Handle, 16, FocusReadBudget) is not { } held) return null;
+        var holdsText = PlainLines(held).Length > 0;
+        return overwrite || !holdsText ? await WriteInNotepadAsync(front.Window.Handle, text, holdsText, ct) : null;
+    }
 
     /// <summary>Types a sum into Calculator, waits for its answer and holds that against the sum worked out here.</summary>
     private async Task<ActionResult> TypeSumAsync(string sum, CancellationToken ct)
@@ -1717,7 +1790,6 @@ public sealed class VantageACI
         {
             if (!ForegroundWindowProbe.Read().Title.TrimStart('*').StartsWith(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase))
                 return new ActionResult(ActionOutcome.Failed, $"nothing was written: {path} did not open in Notepad");
-            await ClearFocusedFieldAsync();
         }
         else
         {
@@ -1732,27 +1804,10 @@ public sealed class VantageACI
             if (window == IntPtr.Zero) return new ActionResult(ActionOutcome.Failed, "nothing was written: Notepad did not open a blank document");
         }
 
-        var wanted = PlainLines(text);
-        string? holds = null;
-        for (var tries = 1; tries <= 2; tries++)
-        {
-            await WindowsAppManager.TypeTextAsync(text, 0, ct);
-            var watch = Stopwatch.StartNew();
-            while (watch.ElapsedMilliseconds < 3_000 + text.Length * 3)
-            {
-                await Task.Delay(80, ct);
-                holds = await PageTextReader.FocusedTextAsync(window, text.Length + 200, FocusReadBudget);
-                if (holds is not null && PlainLines(holds) == wanted)
-                    return new ActionResult(ActionOutcome.Success, $"typed {text.Length} characters into {(again ? path : "a new Notepad document")}");
-            }
-            // Only keys that got lost are worth typing again, and only into the document this step just filled.
-            if (tries == 2 || holds is null || PlainLines(holds).Length >= wanted.Length || Vantage.Common.NativeInterop.GetForegroundWindow() != window) break;
-            CommonUtils.LogDiagnostic("notepad-typed-again", $"wanted={wanted.Length} holds={holds.Length}");
-            await ClearFocusedFieldAsync();
-        }
-        return new ActionResult(ActionOutcome.Failed, holds is null
-            ? "the text was typed into a new Notepad document, but it could not be read back, so it is not saved. Check it, then save it with ctrl+s"
-            : "the Notepad document does not hold exactly what was typed, so it is not saved. Notepad may have corrected a word. Compare WINDOW_TEXT with your text, correct it, then save it with ctrl+s");
+        var written = await WriteInNotepadAsync(window, text, holdsText: again, ct);
+        return written.Complete
+            ? new ActionResult(ActionOutcome.Success, $"typed {text.Length} characters into {(again ? path : "a new Notepad document")}")
+            : new ActionResult(ActionOutcome.Failed, DocumentWriter.Problem(written, text));
     }
 
     /// <summary>Waits for a document with a caret in it, no text and no file behind it.</summary>
@@ -1908,14 +1963,22 @@ public sealed class VantageACI
         _addressBarFocused = false;
         // Typing replaced nothing here, so a file that already held text got the
         // new text after it. The model asked for a replacement and never got one.
-        if (action.GetBool("overwrite", false)) await ClearFocusedFieldAsync();
+        var overwrite = action.GetBool("overwrite", false);
+        if (await WriteLongTextAsync(text, overwrite, ct) is { } written)
+        {
+            var count = text.EnumerateRunes().Count();
+            return !written.Complete ? new ActionResult(ActionOutcome.Failed, DocumentWriter.Problem(written, text))
+                : overwrite && await SaveCorrectionAsync(count, ct) is { } savedLong ? savedLong
+                : new ActionResult(ActionOutcome.Success, $"typed {count} character(s)");
+        }
+        if (overwrite) await ClearFocusedFieldAsync();
         var delay = action.GetInt("delay_ms") ?? 0;
         var typed = await WindowsAppManager.TypeTextAsync(
             text,
             Math.Clamp(delay, 0, 1000),
             ct);
         var expected = text.EnumerateRunes().Count();
-        if (typed == expected && action.GetBool("overwrite", false) && await SaveCorrectionAsync(typed, ct) is { } corrected) return corrected;
+        if (typed == expected && overwrite && await SaveCorrectionAsync(typed, ct) is { } corrected) return corrected;
         return new ActionResult(typed == expected ? ActionOutcome.Success : ActionOutcome.Failed,
             typed == expected
                 ? $"typed {typed} character(s)"
@@ -2198,7 +2261,7 @@ public sealed class VantageACI
     {
         var parts = _reads.Select(read => RequiredToolUse.IsCalculatorWindow(read.Title) && read.Excerpts.Count > 0
             ? read.Excerpts[0]
-            : $"\"{Truncate(FactLedger.PageLabel(read.Title), 60)}\": " + (read.Excerpts.Count == 0 ? read.Loaded ? "nothing found" : "it had not finished loading, so read it again with read_text" : $"{read.Excerpts.Count} passage(s), now in TEXT_READ")).ToList();
+            : $"\"{Truncate(FactLedger.PageLabel(read.Title), 60)}\": " + (read.Excerpts.Count == 0 ? read.Loaded ? "nothing found" : "it had not finished loading, so read it again with read_text" : $"{read.Excerpts.Count} passage(s), now in TEXT_READ" + (read.Instead.Count > 0 ? $". {NotOnIt(read.Instead)}" : ""))).ToList();
         if (SavedPath is not null) parts.Add($"saved {SavedPath}");
         return parts.Count == 0 ? string.Empty : ". " + string.Join("; ", parts);
     }

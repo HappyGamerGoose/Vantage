@@ -147,6 +147,7 @@ dotnet run --project $probe -- --run-snapshot-self-test
 dotnet run --project $probe -- --run-guard-self-test
 dotnet run --project $probe -- --provider-error-self-test
 dotnet run --project $probe -- --progress-self-test
+dotnet run --project $probe -- --chat-name-self-test
 ```
 
 ## License

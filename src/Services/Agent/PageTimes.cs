@@ -30,6 +30,10 @@ internal sealed class PageTimes
     private static readonly Regex Time = new(
         @"(?<![\w.:,/])(?<!\bdays?[,\s]{1,3}(?:and\s)?)(?:(?<h>\d{1,4})\s?(?:hours?|hrs?|h)\b(?:[,\s]\s?(?:and\s)?(?<m>\d{1,2})\s?(?:minutes?|mins?|m)\b)?|(?<m>\d{1,3})\s?(?:minutes?|mins?)\b)(?:[,\s]\s?(?:and\s)?(?<s>\d{1,2})\s?(?:seconds?|secs?|s)\b)?",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    // "8 days, 21 hours, 17 minutes, 39 seconds". A part that is nought is often left out.
+    private static readonly Regex WithDays = new(
+        @"(?<![\w.:,/])(?<d>\d{1,4})\s?(?:days?|d)\b(?:[,\s]{1,2}(?:and\s)?(?<h>\d{1,2})\s?(?:hours?|hrs?|h)\b)?(?:[,\s]{1,2}(?:and\s)?(?<m>\d{1,2})\s?(?:minutes?|mins?|m)\b)?(?:[,\s]{1,2}(?:and\s)?(?<s>\d{1,2})\s?(?:seconds?|secs?|s)\b)?",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex Clock = new(@"^(?<h>\d{1,4}):(?<m>[0-5]\d):(?<s>[0-5]\d)$", RegexOptions.Compiled);
     private static readonly Regex Spaces = new(@"[\s\uFFFC]+", RegexOptions.Compiled);
     private static readonly Regex Reference = new(@"\[[^\]\s]{1,8}\]", RegexOptions.Compiled);
@@ -53,6 +57,7 @@ internal sealed class PageTimes
 
     private readonly List<LeftOut> _found = new();
     private readonly Dictionary<string, Dictionary<int, string>> _times = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dictionary<int, string>> _withDays = new(StringComparer.Ordinal);
     private string _goal = string.Empty;
 
     /// <summary>Totals read in this run that still hold what the task leaves out.</summary>
@@ -68,6 +73,12 @@ internal sealed class PageTimes
             _found.Add(found);
             if (_found.Count > MaxFound) _found.RemoveAt(0);
         }
+        if (_withDays.ContainsKey(page) || _withDays.Count < MaxPages)
+        {
+            if (!_withDays.TryGetValue(page, out var withDays)) _withDays[page] = withDays = new Dictionary<int, string>();
+            foreach (Match match in WithDays.Matches(Spaces.Replace(text, " ")))
+                if ((match.Groups["h"].Success || match.Groups["m"].Success || match.Groups["s"].Success) && withDays.Count < MaxTimes) withDays.TryAdd(Seconds(match), match.Value);
+        }
         if (!_times.TryGetValue(page, out var times))
         {
             if (_times.Count == MaxPages) return;
@@ -75,6 +86,26 @@ internal sealed class PageTimes
         }
         foreach (Match match in Time.Matches(Spaces.Replace(text, " ")))
             if (match.Groups["h"].Success && match.Groups["s"].Success && times.Count < MaxTimes) times.TryAdd(Seconds(match), match.Value);
+    }
+
+    /// <summary>
+    /// Whether a length of time was read in this run, however the page writes it. Days had been
+    /// turned into hours as the task wanted, and 213:17:39 was refused three times because no
+    /// page says 213.
+    /// </summary>
+    /// <param name="exact">False when the seconds were left out.</param>
+    public bool WasRead(int seconds, bool exact) =>
+        _times.Values.Concat(_withDays.Values).Any(page => exact ? page.ContainsKey(seconds) : page.Keys.Any(read => read / 60 == seconds / 60 || (read + 30) / 60 == seconds / 60));
+
+    /// <summary>The time with days that was meant by a number of hours no page gives, as the task wants it written, or null.</summary>
+    /// <param name="line">The line it was typed in, which may name the page.</param>
+    public string? InHours(int hours, string line)
+    {
+        var all = _withDays.SelectMany(page => page.Value.Select(time => (Page: page.Key, Time: time))).ToList();
+        var meant = all.Where(entry => entry.Time.Key / 3600 == hours).ToList();
+        if (meant.Count == 0) meant = all.Where(entry => HasName(line, ShortName(entry.Page))).ToList();
+        return meant.Select(entry => entry.Time.Key).Distinct().Count() == 1
+            ? $"\"{meant[0].Time.Value}\" on \"{meant[0].Page}\" is {AsClock(meant[0].Time.Key)} in hours. " : null;
     }
 
     /// <summary>Every total on the page whose parts stand under it and add up to it to the second, when one of them is left out of the task.</summary>
@@ -174,6 +205,12 @@ internal sealed class PageTimes
         return parts.Count == 0 ? "0 seconds" : string.Join(", ", parts);
     }
 
+    /// <summary>Hours, minutes and seconds with colons, and as many hours as there are.</summary>
+    internal static string AsClock(int seconds) => $"{seconds / 3600}:{seconds / 60 % 60:00}:{seconds % 60:00}";
+
+    /// <summary>The seconds in a cell such as 54:20:53, or null when it is none.</summary>
+    internal static int? ClockSeconds(string cell) => Clock.Match(cell.Trim()) is { Success: true } clock ? Seconds(clock) : null;
+
     internal static string InSum(int seconds) =>
         (seconds % 3600) switch
         {
@@ -255,6 +292,6 @@ internal sealed class PageTimes
     private static int Seconds(Match time)
     {
         int Part(string name) => time.Groups[name].Success ? int.Parse(time.Groups[name].Value, CultureInfo.InvariantCulture) : 0;
-        return Part("h") * 3600 + Part("m") * 60 + Part("s");
+        return Part("d") * 86400 + Part("h") * 3600 + Part("m") * 60 + Part("s");
     }
 }

@@ -462,6 +462,13 @@ internal static class PageTextReader
         return excerpts;
     }
 
+    /// <summary>The text with white space collapsed.</summary>
+    internal static string Clean(string text) => CleanLines(text).Clean;
+
+    /// <summary>A piece of collapsed text that begins and ends between words.</summary>
+    internal static string Cut(string clean, int start, int end) =>
+        clean[WordStart(clean, Math.Max(0, start))..WordEnd(clean, Math.Min(clean.Length, end))];
+
     /// <summary>The text with white space collapsed, and where each of its lines starts and ends.</summary>
     private static (string Clean, List<(int Start, int End)> Lines) CleanLines(string text)
     {

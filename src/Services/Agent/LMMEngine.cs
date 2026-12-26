@@ -42,6 +42,8 @@ public sealed class LmmResponse
     public bool CutOff { get; init; }
     /// <summary>Tokens the model spent thinking without returning the thinking, out of the same limit.</summary>
     public int ThinkingTokens { get; init; }
+    /// <summary>True when the model was let think once and had no room left for an answer.</summary>
+    public bool ThoughtInVain { get; set; }
 }
 
 public abstract class LMMEngine
@@ -350,7 +352,43 @@ public sealed class OpenAICompatEngine : LMMEngine
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> OmitTemperature =
         new(Capabilities.OmitTemperature.Select(key => new KeyValuePair<string, byte>(key, 0)));
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> StillThinks = new();
+    /// <summary>
+    /// The ways to tell a model not to think. DeepSeek V4.1 Flash on Arena took the first
+    /// without a word and thought on 98 of 107 steps all the same, nine times until nothing
+    /// was left for the answer. DeepSeek documents the second. A model that goes on after
+    /// that too gets <see cref="HiddenThinkingAllowance"/> more tokens, and is asked for less.
+    /// </summary>
+    internal const int ByTemplateKeys = 0, ByThinkingType = 1, NothingStopsIt = 2;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> ThinkingOffBy = new(Capabilities.ThinkingOffBy);
+    // Replies to requests that said not to think, and those that came with thinking.
+    private static readonly Dictionary<string, (int Told, int Thought)> ToldNotToThink = new();
+    // The smallest max_tokens that a provider called too large for the model.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> TooManyTokens = new();
+    private static readonly System.Text.RegularExpressions.Regex TokenLimit = new(
+        @"max_(?:completion_)?tokens|completion tokens|maximum context", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// Goes on to the next way when this one does nothing. One reply with a little thinking
+    /// proves nothing, but one that thought until no answer was left does.
+    /// </summary>
+    private void NoteThinking(string key, int way, OpenAiReply reply)
+    {
+        lock (CapabilitiesGate)
+        {
+            // A second request may have been under way when the first one's answer changed it.
+            if (way == NothingStopsIt || ThinkingOffBy.GetValueOrDefault(key) != way) return;
+            var (told, thought) = ToldNotToThink.GetValueOrDefault(key);
+            ToldNotToThink[key] = (++told, thought += reply.HadReasoning ? 1 : 0);
+            var inVain = reply.HadReasoning && string.IsNullOrWhiteSpace(reply.Response.Text);
+            if (!inVain && (!reply.HadReasoning || thought < 2 || thought * 2 < told)) return;
+            ToldNotToThink.Remove(key);
+            // OpenRouter has one field for every model.
+            ThinkingOffBy[key] = TakesReasoningField(BaseUrl) ? NothingStopsIt : way + 1;
+            RememberCapabilities();
+            CommonUtils.LogDiagnostic("llm-thinking-still-on",
+                $"model={Model} way={way} next={ThinkingOffBy[key]} thought={thought}/{told} tokens_out={reply.Response.OutputTokens}; the model thinks although it was told not to");
+        }
+    }
 
     private static void RememberCapabilities()
     {
@@ -358,6 +396,7 @@ public sealed class OpenAICompatEngine : LMMEngine
         {
             Capabilities.SuppressThinking = new Dictionary<string, bool>(SuppressThinking);
             Capabilities.HiddenThinking = new Dictionary<string, bool>(HiddenThinking);
+            Capabilities.ThinkingOffBy = new Dictionary<string, int>(ThinkingOffBy);
             Capabilities.UseMaxCompletionTokens = UseMaxCompletionTokens.Keys.ToList();
             Capabilities.OmitTemperature = OmitTemperature.Keys.ToList();
             Capabilities.Save();
@@ -404,9 +443,23 @@ public sealed class OpenAICompatEngine : LMMEngine
             // Where thinking cannot be turned off, OpenRouter still takes less of it.
             var cannotStop = TakesReasoningField(BaseUrl) && SuppressThinking.TryGetValue(key, out var stops) && !stops;
             var useEffort = (wantLowEffort || cannotStop) && !(HiddenThinking.TryGetValue(key, out var accepted) && !accepted);
+            if (TooManyTokens.TryGetValue(key, out var tooMany) && maxTokens >= tooMany)
+                maxTokens = Math.Max(request.MaxTokens, tooMany - HiddenThinkingAllowance);
+            var way = ThinkingOffBy.GetValueOrDefault(key);
             try
             {
-                return await SendOnceAsync(request, maxTokens, useFlag, useEffort, ct);
+                var sent = await SendOnceAsync(request, maxTokens, useFlag, useEffort, way, ct);
+                if (useFlag) NoteThinking(key, way, sent);
+                return sent;
+            }
+            catch (LmmProviderException pex) when (useFlag && way == ByThinkingType && !TakesReasoningField(BaseUrl)
+                && pex.HttpStatus is 400 or 422
+                && $"{pex.Message} {pex.RawBody}".Contains("thinking", StringComparison.OrdinalIgnoreCase))
+            {
+                ThinkingOffBy[key] = NothingStopsIt;
+                RememberCapabilities();
+                CommonUtils.LogDiagnostic("llm-thinking-type-rejected", $"model={Model} status={pex.HttpStatus}");
+                return await SendAsync(Math.Max(maxTokens, request.MaxTokens + HiddenThinkingAllowance), wantFlag, wantLowEffort: true);
             }
             catch (LmmProviderException pex) when (useFlag
                 && (pex.HttpStatus == 400 || pex.HttpStatus == 422)
@@ -434,15 +487,24 @@ public sealed class OpenAICompatEngine : LMMEngine
                 CommonUtils.LogDiagnostic("llm-parameter-adapted", $"model={Model} status={pex.HttpStatus} msg={pex.Message}");
                 return await SendAsync(maxTokens, wantFlag, wantLowEffort);
             }
+            catch (LmmProviderException pex) when (maxTokens > request.MaxTokens && pex.HttpStatus is 400 or 422
+                && TokenLimit.IsMatch($"{pex.Message} {pex.RawBody}"))
+            {
+                // The room for thinking is more than this model may write.
+                TooManyTokens[key] = maxTokens;
+                CommonUtils.LogDiagnostic("llm-room-refused", $"model={Model} status={pex.HttpStatus} max_tokens={maxTokens}");
+                return await SendAsync(maxTokens, wantFlag, wantLowEffort);
+            }
         }
 
         var hiddenThinker = HiddenThinking.ContainsKey(key);
         var turnedOff = SuppressThinking.TryGetValue(key, out var learned) && learned;
         var thinkOnce = turnedOff && request.AllowThinking;
+        var thinksAnyway = ThinkingOffBy.GetValueOrDefault(key) == NothingStopsIt;
         var reply = await SendAsync(
-            hiddenThinker || thinkOnce ? request.MaxTokens + HiddenThinkingAllowance : request.MaxTokens,
+            hiddenThinker || thinkOnce || thinksAnyway ? request.MaxTokens + HiddenThinkingAllowance : request.MaxTokens,
             turnedOff && !thinkOnce,
-            wantLowEffort: hiddenThinker);
+            wantLowEffort: hiddenThinker || (thinksAnyway && !thinkOnce));
 
         if (reply.Response.ThinkingTokens > 0 && !thinkOnce && !HiddenThinking.ContainsKey(key))
         {
@@ -471,11 +533,13 @@ public sealed class OpenAICompatEngine : LMMEngine
             CommonUtils.LogDiagnostic("llm-reasoning-model-detected",
                 $"model={Model} content_empty={string.IsNullOrWhiteSpace(reply.Response.Text)} finish={reply.FinishReason}; disabling thinking for later calls");
         }
-        else if (reply.HadReasoning && !thinkOnce && TakesReasoningField(BaseUrl) && StillThinks.TryAdd(key, 0))
+        else if (reply.HadReasoning && !thinkOnce && !SuppressThinking.GetValueOrDefault(key) && !thinksAnyway)
         {
-            // Says in the log whether turning it off worked, once for each model.
+            // Told nothing, since the provider refuses that, so it needs the room every time.
+            ThinkingOffBy[key] = NothingStopsIt;
+            RememberCapabilities();
             CommonUtils.LogDiagnostic("llm-thinking-still-on",
-                $"model={Model} tokens_out={reply.Response.OutputTokens} accepted={SuppressThinking.GetValueOrDefault(key)}; the model thinks although it was told not to");
+                $"model={Model} tokens_out={reply.Response.OutputTokens} accepted=False; the model thinks although it was told not to");
         }
 
         if (string.IsNullOrWhiteSpace(reply.Response.Text) && (reply.HadReasoning || reply.EncryptedReasoning))
@@ -485,17 +549,21 @@ public sealed class OpenAICompatEngine : LMMEngine
             // and stopped the run. Retry once, now with thinking disabled (when
             // the provider allows it) and at least as much room as before.
             var retryFlag = !SuppressThinking.TryGetValue(key, out var allowed) || allowed;
-            var firstTokens = hiddenThinker ? request.MaxTokens + HiddenThinkingAllowance : request.MaxTokens;
+            var firstTokens = hiddenThinker || thinksAnyway ? request.MaxTokens + HiddenThinkingAllowance : request.MaxTokens;
             var retryTokens = Math.Max(firstTokens, Math.Min(Math.Max(request.MaxTokens * 4, 1024), ReasoningRetryMaxTokensCeiling));
+            // It thought although it was told not to, and may again: the same room would
+            // end the same way, as it did three times in a row at the end of one run.
+            if (reply.HadReasoning && turnedOff && !thinkOnce) retryTokens = Math.Max(retryTokens, firstTokens + HiddenThinkingAllowance);
             CommonUtils.LogDiagnostic("llm-reasoning-empty-retry",
                 $"model={Model} finish={reply.FinishReason} thinking_off={retryFlag} max_tokens={retryTokens}");
-            reply = await SendAsync(retryTokens, retryFlag, wantLowEffort: HiddenThinking.ContainsKey(key));
+            reply = await SendAsync(retryTokens, retryFlag, wantLowEffort: HiddenThinking.ContainsKey(key) || ThinkingOffBy.GetValueOrDefault(key) == NothingStopsIt);
+            reply.Response.ThoughtInVain = thinkOnce;
         }
 
         return reply.Response;
     }
 
-    private async Task<OpenAiReply> SendOnceAsync(LmmRequest request, int maxTokens, bool suppressThinking, bool lowEffort, CancellationToken ct)
+    private async Task<OpenAiReply> SendOnceAsync(LmmRequest request, int maxTokens, bool suppressThinking, bool lowEffort, int way, CancellationToken ct)
     {
         var parameterKey = $"{BaseUrl}|{Model}";
         var body = new JsonObject
@@ -512,6 +580,11 @@ public sealed class OpenAICompatEngine : LMMEngine
             // still spent about 80% of its output on thinking nobody sees.
             if (suppressThinking) body["reasoning"] = new JsonObject { ["enabled"] = false };
             else if (lowEffort) body["reasoning"] = new JsonObject { ["effort"] = HiddenThinkingEffort };
+        }
+        else if (suppressThinking && way == ByThinkingType)
+        {
+            // DeepSeek's own API, and gateways that pass its fields on.
+            body["thinking"] = new JsonObject { ["type"] = "disabled" };
         }
         else if (suppressThinking)
         {

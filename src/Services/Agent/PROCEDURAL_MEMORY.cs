@@ -127,7 +127,7 @@ public static class PROCEDURAL_MEMORY
             "Open web pages one after another and read the exact text of each, all in one step. Use it whenever you need facts from pages whose addresses you know, such as Wikipedia articles.\n" +
             "```json\n{ \"action\": \"read_pages\", \"urls\": [\"https://en.wikipedia.org/wiki/Mali\", \"https://en.wikipedia.org/wiki/Chad\"], \"find\": [\"Population\", \"Area\"] }\n```\n" +
             "- urls: 1 to 8 whole addresses.\n" +
-            "- find (list of strings): the words to look for on every page. The text around each goes into TEXT_READ under the page's name, and a page that does not exist is reported."
+            "- find (list of strings): the words to look for on every page. The text around each goes into TEXT_READ under the page's name, and a page that does not exist is reported. For a word that is not on a page you get its opening sentence, where dates of birth and death often stand in brackets after the name."
         );
 
         yield return (

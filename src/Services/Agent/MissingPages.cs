@@ -27,6 +27,7 @@ internal sealed class MissingPages
     private readonly List<string> _titles = new();
     private readonly Dictionary<string, List<string>> _inVain = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _names = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _found = new(StringComparer.OrdinalIgnoreCase);
 
     public int Count => _titles.Count;
 
@@ -71,6 +72,7 @@ internal sealed class MissingPages
             if (found(word))
             {
                 _inVain.Remove(word);
+                _found.Add(word);
                 continue;
             }
             if (!_inVain.TryGetValue(word, out var pages)) _inVain[word] = pages = new List<string>();
@@ -131,8 +133,10 @@ internal sealed class MissingPages
 
     // Only a name the task gives can turn out not to exist. "Floor area" is missing
     // from one article and there in the next.
+    // What stands on one page is no thing that does not exist. "Born", a column of the task's
+    // table, was on seven climbers' pages and then called settled for the four without it.
     private bool IsSettled(string word) =>
-        _names.Contains(word) && _inVain.TryGetValue(word, out var pages) && pages.Count >= SearchesUntilSettled;
+        _names.Contains(word) && !_found.Contains(word) && _inVain.TryGetValue(word, out var pages) && pages.Count >= SearchesUntilSettled;
 
     /// <summary>Whether the task writes every word of this with a capital, as in "the Norvik Spire".</summary>
     private static bool IsNameIn(string? goal, string text)

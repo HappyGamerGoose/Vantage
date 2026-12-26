@@ -16,15 +16,14 @@ internal sealed class FactLedger
 {
     private const int MaxNotes = 40;
     private const int MaxNoteLength = 240;
-    private const int MaxReadExcerpts = 60;
     private const int MaxExcerptsPerPage = 12;
     // Of a page read before, this many passages stay when it is read again.
     private const int MaxEarlierExcerpts = 4;
     // A word that was looked for counts as much as this many figures.
     private const int WordWeight = 10;
     private const int MaxExcerptLength = 420;
-    // A heading with its table is one long passage. The newest few stay whole.
-    private const int MaxLongExcerpts = 3;
+    // A heading with its table is one long passage. The few with the most figures stay whole.
+    private const int MaxLongExcerpts = 5;
     private const int MinValueDigits = 3;
     private const int MinNoisyDecimals = 9;
     private const decimal NoiseTolerance = 0.000000001m;
@@ -48,6 +47,15 @@ internal sealed class FactLedger
     // 1,234,567 and, as in India, 12,34,567.
     private static readonly Regex Grouped = new(@"^(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})(?:\.\d+)?$", RegexOptions.Compiled);
     private static readonly Regex Year = new(@"^(19|20)\d\d$", RegexOptions.Compiled);
+    // What Calculator says a sum comes to, in its display and in its history.
+    private static readonly Regex Answer = new(@"(?:=|\bDisplay is)\s*(?<number>\d[\d,]*(?:\.\d+)?)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex WantsWhole = new(
+        @"\bwhole\s+(?:numbers?|met(?:re|er)s?|feet|kilomet(?:re|er)s?|km|percent|kilograms?|kg)\b|\bnearest\s+(?:whole|integer|met(?:re|er)|foot|kilomet(?:re|er)|km|percent|kilogram|kg)\b|\b(?:no|without|zero|0)\s+decimals?\b|\bintegers?\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    // Hours past 99, as they come from days: 213:17:39, or 213 hours, 17 minutes, 39 seconds.
+    private static readonly Regex ManyHours = new(
+        @"(?<![\d:.])(?<h>\d{3,5})(?::(?<m>[0-5]\d)(?::(?<s>[0-5]\d))?(?![\d:])|\s?(?:hours?|hrs?|h)\b[,\s]{1,2}(?:and\s)?(?<m>\d{1,2})\s?(?:minutes?|mins?|m)\b(?:[,\s]{1,2}(?:and\s)?(?<s>\d{1,2})\s?(?:seconds?|secs?|s)\b)?)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex BrowserSuffix = new(
         @"(?:\s+and \d+ more pages?)?(?:\s+-\s+(?:Personal|Work|Profile \d+))?\s+[-–—]\s+(?:Microsoft Edge|Google Chrome|Mozilla Firefox(?: Private Browsing)?|Chromium|Brave|Vivaldi|Opera|LibreWolf)$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -58,6 +66,9 @@ internal sealed class FactLedger
     private readonly List<string> _notes = new();
     private readonly List<ReadExcerpt> _read = new();
     private int _reading;
+
+    /// <summary>The user's task, which can ask for whole numbers or for totals.</summary>
+    public string Goal { get; set; } = string.Empty;
 
     /// <summary>The lengths of time on the pages, and what is left of them without what the task leaves out.</summary>
     public PageTimes Times { get; } = new();
@@ -136,6 +147,83 @@ internal sealed class FactLedger
 
     // Every number commands worked out, however short.
     private readonly HashSet<string> _outputNumbers = new(StringComparer.Ordinal);
+    // Every answer Calculator gave.
+    private readonly HashSet<string> _answers = new(StringComparer.Ordinal);
+
+    private void NoteAnswers(string text, string? windowTitle)
+    {
+        if (!RequiredToolUse.IsCalculatorWindow(windowTitle)) return;
+        _answers.UnionWith(Answer.Matches(text).Select(match => Canonical(match.Groups["number"].Value.Replace(",", string.Empty))));
+    }
+
+    /// <summary>
+    /// The whole number a worked-out value rounds to. Calculator showed 42,338.0993 and the
+    /// task wanted it rounded to a whole number, and 42338 was refused as made up.
+    /// </summary>
+    private static bool IsWholeOf(string typed, string source) =>
+        !typed.Contains('.') && !typed.Contains(' ') && source.Contains('.')
+        && decimal.TryParse(source, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var exact)
+        && decimal.TryParse(typed, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var shown)
+        && (Math.Round(exact, 0, MidpointRounding.AwayFromZero) == shown || Math.Round(exact, 0, MidpointRounding.ToEven) == shown);
+
+    // Without the times of a hundred hours and more that are known: the hours in them are on no page.
+    private string WithoutKnownTimes(string text, IReadOnlyList<TableTotals.Total> totals) =>
+        ManyHours.Replace(text, match => IsKnownTime(match, totals) ? "#" : match.Value);
+
+    private bool IsKnownTime(Match time, IReadOnlyList<TableTotals.Total> totals)
+    {
+        var (seconds, exact) = (Seconds(time), time.Groups["s"].Success);
+        if (Times.WasRead(seconds, exact) || totals.Any(total => total.Seconds is { } sum && (exact ? sum == seconds : sum / 60 == seconds / 60))) return true;
+        // Worked out in hours, minutes or seconds.
+        return exact && _answers.Concat(_outputNumbers).Any(source => decimal.TryParse(source, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var value)
+            && value < 100_000_000m && (value == seconds || Decimals(source) >= 2 && Math.Abs(value * 60 - seconds) < 1 || Decimals(source) >= 4 && Math.Abs(value * 3600 - seconds) < 1));
+    }
+
+    private static int Decimals(string number) => number.IndexOf('.') is >= 0 and var point ? number.Length - point - 1 : 0;
+
+    private static int Seconds(Match time)
+    {
+        int Part(string name) => time.Groups[name].Success ? int.Parse(time.Groups[name].Value, System.Globalization.CultureInfo.InvariantCulture) : 0;
+        return Part("h") * 3600 + Part("m") * 60 + Part("s");
+    }
+
+    /// <summary>What the computer knows about values it has just refused, for the refusal to say, or an empty text.</summary>
+    /// <param name="totals">What the columns of the run's own tables add up to.</param>
+    public string Hints(IReadOnlyList<string> blocked, AgentAction action, IReadOnlyList<TableTotals.Total> totals)
+    {
+        var typed = TypedText(action).ToList();
+        var hints = new List<string>();
+        foreach (var line in typed.SelectMany(text => text.Split('\n')))
+        foreach (Match time in ManyHours.Matches(line))
+            if (!IsKnownTime(time, totals) && Times.InHours(Seconds(time) / 3600, line) is { } inHours) hints.Add(inHours);
+        foreach (var value in blocked.Select(value => value.Replace(",", string.Empty)))
+        {
+            if (!decimal.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var shown) || shown == 0) continue;
+            var near = _answers.Concat(_outputNumbers).Where(source => source.Contains('.'))
+                .Select(source => (Source: source, Known: decimal.TryParse(source, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var exact), Exact: exact))
+                .Where(entry => entry.Known && Math.Abs(entry.Exact - shown) < shown / 1000).DistinctBy(entry => entry.Exact).ToList();
+            if (near.Count == 1 && Decimals(value) <= 10)
+                hints.Add($"{near[0].Source} was worked out, which is {Math.Round(near[0].Exact, Decimals(value), MidpointRounding.AwayFromZero).ToString($"F{Decimals(value)}", System.Globalization.CultureInfo.InvariantCulture)} when it is rounded, not {value}. ");
+        }
+        if (TableTotals.AreAsked(Goal) && !typed.Any(IsTable) && TableTotals.Told(totals) is { } told) hints.Add(told);
+        return string.Concat(hints.Distinct());
+    }
+
+    // How a page looks is no finding. A report with every number right was refused twice for
+    // the grey of its table lines, #999, and a chart is all sizes and positions.
+    private static readonly Regex StyleSheet = new(@"<style\b[^>]*>.*?(?:</style\s*>|\z)", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
+    private static readonly Regex LayoutAttribute = new(
+        @"(?<=<[A-Za-z][^<>]*\s)(?:style|width|height|x|y|x1|x2|y1|y2|cx|cy|r|rx|ry|dx|dy|viewBox|points|d|transform|fill|stroke|stop-color|stroke-width|stroke-dasharray|font-size|color|bgcolor|cellpadding|cellspacing)\s*=\s*(?:""[^""<>]*""|'[^'<>]*')",
+        RegexOptions.Compiled);
+    private static readonly Regex Colour = new(
+        @"(?<=(?:color|background|border|outline|fill|stroke|shadow|gradient|--)[\w-]*\s*[:(][^;{}<>\r\n]{0,80})#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})(?!\w)",
+        RegexOptions.Compiled);
+
+    /// <summary>A text without what only says how a web page looks: its colours, sizes and positions.</summary>
+    internal static string WithoutLooks(string text) =>
+        text.Contains('#') || text.Contains('<')
+            ? Colour.Replace(LayoutAttribute.Replace(StyleSheet.Replace(text, string.Empty), string.Empty), string.Empty)
+            : text;
 
     // Blanked rather than taken out, so that positions stay true.
     private static string WithoutPaths(string text) =>
@@ -246,7 +334,8 @@ internal sealed class FactLedger
     /// True when <paramref name="typed"/> is <paramref name="source"/> rounded to
     /// fewer decimal places, either way a halfway value can go: PowerShell's
     /// [math]::Round rounds 12.25 to 12.2, most people to 12.3. A whole number
-    /// does not count, so 238 is still refused where only 237.86 was read.
+    /// does not count here, so 238 is still refused where a page says 237.86:
+    /// only what was worked out, or a task that wants whole numbers, allows it.
     /// </summary>
     internal static bool IsRoundingOf(string typed, string source)
     {
@@ -303,30 +392,31 @@ internal sealed class FactLedger
     /// Returns how many passages have not been read before in this run.
     /// </summary>
     /// <param name="searches">The words that were looked for, so that the first place of each stays.</param>
-    public int RecordRead(IEnumerable<string> excerpts, string? windowTitle = null, IReadOnlyList<string>? searches = null)
+    /// <param name="ownText">The window shows a file of this run, so a value that went into it without a source does not confirm itself.</param>
+    public int RecordRead(IEnumerable<string> excerpts, string? windowTitle = null, IReadOnlyList<string>? searches = null, bool ownText = false)
     {
         var page = PageLabel(windowTitle);
         var added = 0;
         var passages = new List<string>();
         foreach (var excerpt in excerpts)
         {
-            _readValues.UnionWith(ReadValues(excerpt));
+            _readValues.UnionWith(ReadValues(excerpt).Where(key => !ownText || !_typedUnconfirmed.ContainsKey(key)));
+            NoteAnswers(excerpt, windowTitle);
             if (_seen.Add($"{page}\n{excerpt}")) added++;
             passages.Add(excerpt.Length <= PageTextReader.LongestPassage ? excerpt : excerpt[..PageTextReader.LongestPassage]);
         }
         _reading++;
-        foreach (var entry in Weighed(page, passages, searches ?? Array.Empty<string>()))
+        if (!_searched.TryGetValue(page, out var words)) _searched[page] = words = new List<string>();
+        words.AddRange((searches ?? Array.Empty<string>()).Select(search => search.Trim()).Where(search => search.Length > 0 && !words.Contains(search, StringComparer.OrdinalIgnoreCase)));
+        foreach (var passage in passages)
         {
             // Reading a passage again makes it the newest, so it is the last to go.
-            _read.RemoveAll(held => held.Page == page && held.Reading != _reading && entry.Text.StartsWith(held.Text, StringComparison.Ordinal));
-            _read.Add(entry);
+            _read.RemoveAll(held => held.Page == page && (held.Text == passage || held.Reading != _reading && passage.StartsWith(held.Text, StringComparison.Ordinal)));
+            _read.Add(new ReadExcerpt(page, passage, 0, _reading));
         }
-        while (_read.Count(entry => entry.Text.Length > MaxExcerptLength) > MaxLongExcerpts)
-        {
-            var oldest = _read.FindIndex(entry => entry.Text.Length > MaxExcerptLength);
-            var cut = _read[oldest].Text.LastIndexOf(' ', MaxExcerptLength);
-            _read[oldest] = _read[oldest] with { Text = _read[oldest].Text[..(cut > 0 ? cut : MaxExcerptLength)] };
-        }
+        Join(page);
+        Weigh(page, words);
+        while (_read.Count(entry => entry.Text.Length > MaxExcerptLength) > MaxLongExcerpts) ShortenOne();
 
         // One long page must not push the other pages out of view. Six words on one page
         // gave 21 passages, and the first of them went: the only one with the figures.
@@ -336,31 +426,167 @@ internal sealed class FactLedger
             var fromEarlier = earlier > 0 && (earlier > MaxEarlierExcerpts || latest <= MaxExcerptsPerPage - MaxEarlierExcerpts);
             DropLightest(entry => entry.Page == page && entry.Reading != _reading == fromEarlier);
         }
-        while (_read.Count > MaxReadExcerpts)
+        while (_read.Count > 1 && _read.Sum(entry => entry.Text.Length) > Room)
         {
             // Not what was read just now: the model has not seen that yet.
-            var earlier = _read.Where(entry => entry.Reading != _reading).Select(entry => entry.Page).ToHashSet();
-            var fullest = _read.Where(entry => earlier.Contains(entry.Page)).GroupBy(entry => entry.Page).MaxBy(entries => entries.Count())!.Key;
-            DropLightest(entry => entry.Page == fullest && entry.Reading != _reading);
+            var earlier = _read.Where(entry => entry.Reading != _reading).ToList();
+            if (earlier.Count == 0) break;
+            // What says nothing that a weightier passage of its page does not say goes first,
+            // and the best one of a page goes last.
+            var best = earlier.GroupBy(entry => entry.Page).Select(entries => entries.MaxBy(entry => entry.Weight)!).ToHashSet(ReferenceEqualityComparer.Instance);
+            var spare = earlier.Where(entry => !best.Contains(entry)).ToList();
+            _read.Remove(spare.Count > 0 ? spare.MinBy(entry => entry.Weight)! : earlier[0]);
         }
         return added;
     }
 
+    /// <summary>
+    /// How many letters of what was read are kept in the prompt. Sixty passages were kept
+    /// before, whichever they were: enough for the pages of twenty things, not of thirty.
+    /// A run read all it needed in 11 steps and then opened the same pages 137 times more,
+    /// each time for the values that had just been pushed out by the last ones.
+    /// </summary>
+    public int Room { get; set; } = SmallRoom;
+    internal const int SmallRoom = 28_000;
+    internal const int LargeRoom = 36_000;
+
+    /// <summary>The room that a model with a context window of so many tokens has for it.</summary>
+    internal static int RoomFor(int contextWindow) => contextWindow >= 60_000 ? LargeRoom : SmallRoom;
+
+    // The words that were looked for on each page, in any reading of it.
+    private readonly Dictionary<string, List<string>> _searched = new(StringComparer.Ordinal);
+
     private void DropLightest(Func<ReadExcerpt, bool> among) => _read.Remove(_read.Where(among).MinBy(entry => entry.Weight)!);
 
-    // Without those that the start of another one holds as well. Thirteen words made nearly
-    // every passage the first one for some word, and the one with a mission's mass and times,
-    // which has five of the words and all of the figures, was dropped as if it were like the
-    // rest. So the passage that adds the most comes first, and the next is judged by what it adds to that.
-    private IEnumerable<ReadExcerpt> Weighed(string page, List<string> passages, IReadOnlyList<string> searches)
+    // A long passage becomes what stands around the words it was found for. The first letters
+    // of a page's text are its menus, and the year of a discovery was cut off behind them.
+    // The one that loses the least goes first, so the table with all the rows stays whole for longest.
+    private void ShortenOne()
     {
-        var starts = passages.Select(passage => passage.Length <= MaxExcerptLength ? passage : passage[..MaxExcerptLength]).ToList();
-        var kept = Enumerable.Range(0, passages.Count).Where(at => !Enumerable.Range(0, passages.Count)
-            .Any(other => other != at && starts[other].Contains(passages[at], StringComparison.Ordinal) && (passages[other] != passages[at] || other > at))).ToList();
-        var words = searches.Select(search => search.Trim()).Where(search => search.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var (_, at, text) = Enumerable.Range(0, _read.Count).Where(at => _read[at].Text.Length > MaxExcerptLength).Select(at =>
+        {
+            var words = _searched.GetValueOrDefault(_read[at].Page) ?? new List<string>();
+            var shorter = Around(_read[at].Text, words);
+            // What another passage of the page still says is not lost.
+            var rest = string.Join("\n", _read.Where((entry, other) => other != at && entry.Page == _read[at].Page).Select(entry => entry.Text).Append(shorter));
+            var lost = FiguresIn(_read[at].Text).Except(FiguresIn(rest)).Count() + WordWeight * words.Count(word => Has(_read[at].Text, word) && !Has(rest, word));
+            return (Lost: (lost, _read[at].Reading), At: at, Text: shorter);
+        }).MinBy(entry => entry.Lost);
+        var page = _read[at].Page;
+        _read[at] = _read[at] with { Text = text };
+        // The others of its page may be the only ones now that say something it said.
+        Weigh(page, _searched.GetValueOrDefault(page) ?? new List<string>());
+    }
+
+    private static bool Has(string text, string word) => text.Contains(word, StringComparison.OrdinalIgnoreCase);
+
+    // Two passages of a page of which one ends where the other begins are one. Eleven rows
+    // that were looked for by name gave the same table six times, each a row further down,
+    // and that took the room of six other pages.
+    private void Join(string page)
+    {
+        for (var again = true; again;)
+        {
+            again = false;
+            var here = _read.Where(entry => entry.Page == page).ToList();
+            foreach (var first in here)
+            foreach (var second in here)
+            {
+                if (ReferenceEquals(first, second) || again || Joined(first.Text, second.Text) is not { Length: <= MaxJoinedLength } joined) continue;
+                _read.Remove(first);
+                _read.Remove(second);
+                _read.Add(new ReadExcerpt(page, joined, 0, Math.Max(first.Reading, second.Reading)));
+                again = true;
+            }
+        }
+    }
+
+    private const int MaxJoinedLength = 2_600;
+    private const int MinOverlap = 60;
+
+    /// <summary>The two as one text when the second begins inside the first and goes on after it, or null.</summary>
+    internal static string? Joined(string first, string second)
+    {
+        if (second.Length < MinOverlap || first.Length < MinOverlap) return null;
+        var at = first.IndexOf(second[..MinOverlap], StringComparison.Ordinal);
+        return at >= 0 && second.StartsWith(first[at..], StringComparison.Ordinal) ? first[..at] + second : null;
+    }
+
+    /// <summary>The parts of a long passage that stand around these words, or its start when none is in it.</summary>
+    internal static string Around(string text, IReadOnlyList<string> words)
+    {
+        if (text.Length <= MaxExcerptLength) return text;
+        var places = words.Select(word => (At: BestPlace(text, word), word.Length)).Where(place => place.At >= 0).OrderBy(place => place.At).ToList();
+        string Piece(int from, int to)
+        {
+            // Whole words only.
+            if (from > 0 && text.IndexOf(' ', from) is >= 0 and var start && start < to) from = start + 1;
+            if (to < text.Length && text.LastIndexOf(' ', to) is var end && end > from) to = end;
+            return text[from..to];
+        }
+        if (places.Count == 0) return Piece(0, MaxExcerptLength);
+        var each = Math.Max(MinAroundWord, (MaxExcerptLength - (places.Count - 1) * 3) / places.Count);
+        var parts = new List<(int From, int To)>();
+        var left = MaxExcerptLength;
+        foreach (var place in places)
+        {
+            // Mostly what follows: a value stands behind its name.
+            var (from, to) = (Math.Max(0, place.At - each / 6), Math.Min(text.Length, place.At + Math.Max(place.Length, each - each / 6)));
+            if (parts.Count > 0 && from <= parts[^1].To) (from, to) = (parts[^1].To, Math.Max(to, parts[^1].To));
+            to = Math.Min(to, from + left);
+            if (to - from < 1) continue;
+            left -= to - from + 3;
+            if (parts.Count > 0 && from == parts[^1].To) parts[^1] = (parts[^1].From, to);
+            else parts.Add((from, to));
+            if (left < MinAroundWord / 2) break;
+        }
+        return string.Join(" … ", parts.Select(part => Piece(part.From, part.To)));
+    }
+
+    private const int MinAroundWord = 90;
+
+    // The place where the most figures follow the word, or the first. "Discovery" stands in
+    // the menu above an article too, and there no year comes after it.
+    private static int BestPlace(string text, string word)
+    {
+        var (best, most) = (-1, -1);
+        for (var at = text.IndexOf(word, StringComparison.OrdinalIgnoreCase); at >= 0; at = text.IndexOf(word, at + word.Length, StringComparison.OrdinalIgnoreCase))
+        {
+            var after = at + word.Length;
+            var figures = Math.Min(MaxFiguresAfter, Figures.Matches(text.Substring(after, Math.Min(MinAroundWord, text.Length - after))).Count) + (IsWritten(word, text[at..after]) ? 1 : 0);
+            if (figures > most) (best, most) = (at, figures);
+        }
+        return best;
+    }
+
+    // More of them is a table or a list of notes, which says no more about the word.
+    private const int MaxFiguresAfter = 2;
+
+    private static bool IsWritten(string word, string text)
+    {
+        for (var at = text.IndexOf(word, StringComparison.Ordinal); at >= 0; at = text.IndexOf(word, at + 1, StringComparison.Ordinal))
+            if (at + word.Length == text.Length || !char.IsLetter(text[at + word.Length])) return true;
+        return false;
+    }
+
+    private static HashSet<string> FiguresIn(string text) => Figures.Matches(Footnote.Replace(text, " ")).Select(match => match.Value).ToHashSet(StringComparer.Ordinal);
+
+    // Without those that another one holds as well. Thirteen words made nearly every passage the
+    // first one for some word, and the one with a mission's mass and times, which has five of the
+    // words and all of the figures, was dropped as if it were like the rest. So the passage that
+    // adds the most comes first, and the next is judged by what it adds to that, whichever
+    // reading of the page it is from.
+    private void Weigh(string page, IReadOnlyList<string> words)
+    {
+        var here = Enumerable.Range(0, _read.Count).Where(at => _read[at].Page == page).ToList();
+        var shown = here.ToDictionary(at => at, at => _read[at].Text);
+        var kept = here.Where(at => !here.Any(other => other != at && shown[at].Split(" … ").All(part => shown[other].Contains(part, StringComparison.Ordinal)) && (shown[other] != shown[at] || other > at))).ToList();
         var adds = kept.ToDictionary(at => at, at => (
-            Words: words.Where(word => starts[at].Contains(word, StringComparison.OrdinalIgnoreCase)).ToHashSet(StringComparer.OrdinalIgnoreCase),
-            Figures: Figures.Matches(Footnote.Replace(starts[at], " ")).Select(match => match.Value).ToHashSet(StringComparer.Ordinal)));
+            // Written just so it is the name of a value: "Mass number [252]" went for a passage
+            // with "mass numbers 240–257", which has the more figures.
+            Words: words.Where(word => shown[at].Contains(word, StringComparison.OrdinalIgnoreCase))
+                .Concat(words.Where(word => IsWritten(word, shown[at])).Select(word => "=" + word)).ToHashSet(StringComparer.OrdinalIgnoreCase),
+            Figures: FiguresIn(shown[at])));
         var weights = new Dictionary<int, int>();
         while (weights.Count < kept.Count)
         {
@@ -373,7 +599,8 @@ internal sealed class FactLedger
                 adds[at].Figures.ExceptWith(foundFigures);
             }
         }
-        return kept.Select(at => new ReadExcerpt(page, passages[at], weights[at], _reading)).ToList();
+        foreach (var at in kept) _read[at] = _read[at] with { Weight = weights[at] };
+        foreach (var at in here.Except(kept).OrderDescending().ToList()) _read.RemoveAt(at);
     }
 
     private static readonly Regex Figures = new(@"\d+(?:[.,]\d+)*", RegexOptions.Compiled);
@@ -407,6 +634,7 @@ internal sealed class FactLedger
     {
         // A value typed without a source does not confirm itself by being on screen.
         _readValues.UnionWith(ReadValues(text).Where(key => !_typedUnconfirmed.ContainsKey(key)));
+        NoteAnswers(text, windowTitle);
         if (!isWebPage) return;
         Times.Note(PageLabel(windowTitle), text, goal);
         var passages = PageFigures.Find(text, goal);
@@ -414,7 +642,8 @@ internal sealed class FactLedger
         var page = PageLabel(windowTitle);
         _pages.RemoveAll(entry => entry.Page == page);
         _pages.Add((page, passages));
-        if (_pages.Count > MaxPages) _pages.RemoveAt(0);
+        // One that was also read with read_text is in the prompt twice.
+        if (_pages.Count > MaxPages) _pages.RemoveAt(Math.Max(0, _pages.FindIndex(entry => entry.Page != page && _read.Any(held => held.Page == entry.Page))));
     }
 
     /// <summary>
@@ -426,7 +655,8 @@ internal sealed class FactLedger
         foreach (var output in outputs)
         {
             if (!_seen.Add($"output\n{output}")) continue;
-            _readValues.UnionWith(ReadValues(output));
+            // It may be the file itself that a command printed.
+            _readValues.UnionWith(ReadValues(output).Where(key => !_typedUnconfirmed.ContainsKey(key)));
             _outputNumbers.UnionWith(NumbersIn(output));
         }
     }
@@ -467,11 +697,13 @@ internal sealed class FactLedger
     /// False where short sizes are not checked, as in a browser: "16 GB laptop" typed
     /// there is a search, not something that was read.
     /// </param>
-    public IReadOnlyList<string> BlockedValues(AgentAction action, IEnumerable<string?> otherSources, bool checkSizes = true)
+    /// <param name="totals">What the columns of the run's own tables add up to.</param>
+    public IReadOnlyList<string> BlockedValues(AgentAction action, IEnumerable<string?> otherSources, bool checkSizes = true, IReadOnlyList<TableTotals.Total>? totals = null)
     {
+        totals ??= Array.Empty<TableTotals.Total>();
         var missing = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var text in TypedText(action))
-        foreach (var (key, written) in ExtractValues(text))
+        foreach (var (key, written) in ExtractValues(WithoutKnownTimes(WithoutLooks(text), totals)))
             if (checkSizes || !key.Contains(' ')) missing[key] = written;
         if (missing.Keys.Any(UnitFactors.Contains) && TypedText(action).All(text => Sum.IsMatch(text.Replace(" ", string.Empty))))
             foreach (var factor in UnitFactors) missing.Remove(factor);
@@ -485,9 +717,12 @@ internal sealed class FactLedger
         }
         // Calculator showed 325.2860638931146 and the task wanted one decimal place.
         // Refusing 325.3 sent the model to work every density out again in PowerShell.
+        var toWhole = WantsWhole.IsMatch(Goal) ? sources : _answers.Concat(_outputNumbers).ToList();
+        bool Follows(string key) => sources.Any(source => IsRoundingOf(key, source)) || toWhole.Any(source => IsWholeOf(key, source))
+            || totals.Any(total => total.Seconds is null && (Canonical(total.Written) == key || IsRoundingOf(key, total.Written)));
         foreach (var key in missing.Keys.ToList())
         {
-            if (IsKnownMeasure(key, sources) || sources.Any(source => IsRoundingOf(key, source))) missing.Remove(key);
+            if (IsKnownMeasure(key, sources) || Follows(key)) missing.Remove(key);
         }
         if (missing.Values.Any(written => written.Contains(',')))
         {
@@ -495,7 +730,7 @@ internal sealed class FactLedger
             var known = sources.Concat(sources.Select(WithoutFloatingPointNoise).OfType<string>()).ToHashSet(StringComparer.Ordinal);
             foreach (var (key, written) in missing.ToList())
             {
-                if (AreKnownColumns(written, inTable, part => known.Contains(part) || sources.Any(source => IsRoundingOf(part, source)))) missing.Remove(key);
+                if (AreKnownColumns(written, inTable, part => known.Contains(part) || Follows(part))) missing.Remove(key);
             }
         }
         if (missing.Count == 0) return Array.Empty<string>();

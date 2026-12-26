@@ -26,6 +26,9 @@ public sealed class LmmAgent
     public bool UseThinking { get; set; }
     /// <summary>Set to let the model think before its next reply, where Vantage has turned that off.</summary>
     public bool ThinkOnNextReply { get; set; }
+
+    /// <summary>True when the last reply was let think and came back blank at first.</summary>
+    public bool LastThoughtInVain { get; private set; }
     public LMMEngine Engine => _engine;
     public PersistentTaskContext? TaskContext { get; set; }
     public string? ActiveTaskGoal { get; set; }
@@ -249,6 +252,7 @@ public sealed class LmmAgent
             LastOutputTokens = response.OutputTokens;
             LastReplyCutOff = response.CutOff;
             LastReplyThinkingTokens = response.ThinkingTokens;
+            LastThoughtInVain = response.ThoughtInVain;
             ThinkOnNextReply = false;
             return response;
         }

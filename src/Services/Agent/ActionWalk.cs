@@ -396,7 +396,7 @@ internal static class ActionWalk
     }
 
     // The keys of a key, press_key or press_window_key step, lowercased and by the names Chord explains.
-    private static List<string> Keys(AgentAction step)
+    internal static List<string> Keys(AgentAction step)
     {
         var raw = step.GetStringList("keys");
         if (raw.Count == 0)

@@ -12,35 +12,52 @@ namespace Vantage.Services.Agent;
 
 internal sealed class PagesRead
 {
-    private readonly Dictionary<string, (string Label, HashSet<string> Words)> _pages = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Label, HashSet<string> Words, HashSet<string> Found)> _pages = new(StringComparer.Ordinal);
     private readonly HashSet<string> _told = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _timesTold = new(StringComparer.Ordinal);
+    // A model that goes on asking for a page, each time with other words, gets it.
+    private const int MaxTimesTold = 3;
 
     /// <summary>Takes in one page. A page on which nothing was found may be opened again: it may not have loaded.</summary>
-    public void Note(string? url, string label, IEnumerable<string> words, bool found)
+    /// <param name="stands">Which of the words stand on it. All of them, when that is not known.</param>
+    public void Note(string? url, string label, IEnumerable<string> words, bool found, Func<string, bool>? stands = null)
     {
         if (string.IsNullOrWhiteSpace(url) || !found) return;
-        if (!_pages.TryGetValue(Key(url), out var page) || page.Label != label) page = (label, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-        page.Words.UnionWith(words.Select(word => word.Trim()));
+        if (!_pages.TryGetValue(Key(url), out var page) || page.Label != label) page = (label, new HashSet<string>(StringComparer.OrdinalIgnoreCase), new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var looked = words.Select(word => word.Trim()).ToList();
+        page.Words.UnionWith(looked);
+        page.Found.UnionWith(looked.Where(word => stands?.Invoke(word) != false));
         _pages[Key(url)] = page;
     }
 
     /// <summary>
     /// The action without the pages whose text the model still has, or null when that
     /// leaves none, and what to say about them, or null when all are to be opened. Said
-    /// once for each page: asked again, it is opened, since a page can change.
+    /// once for each page and its words: asked again, it is opened, since a page can change.
+    /// A run asked for "Mass number [" on a page it had read for "Mass number", so what
+    /// counts is whether the words stand in the passages that it has, and it is told where.
     /// </summary>
-    /// <param name="isShown">Whether the prompt still holds what was read on the page with this name.</param>
-    public (AgentAction? Action, string? Note) Without(AgentAction action, Func<string, bool> isShown)
+    /// <param name="held">The passages from the page with this name that the prompt still holds.</param>
+    public (AgentAction? Action, string? Note) Without(AgentAction action, Func<string, IReadOnlyList<string>> held)
     {
         var (urls, words) = (ActionRecipes.Strings(action, "urls", "url"), ActionRecipes.Strings(action, "find", "find"));
-        var known = urls.Where(url => _pages.TryGetValue(Key(url), out var page) && !_told.Contains(Key(url)) && isShown(page.Label)
-            && words.Count > 0 && words.All(word => page.Words.Any(earlier => earlier.Contains(word, StringComparison.OrdinalIgnoreCase)))).ToList();
+        string Asked(string url) => Key(url) + "\n" + string.Join("\n", words.Select(Bare).Order(StringComparer.OrdinalIgnoreCase)).ToLowerInvariant();
+        var known = urls.Where(url => _pages.TryGetValue(Key(url), out var page) && !_told.Contains(Asked(url)) && _timesTold.GetValueOrDefault(Key(url)) < MaxTimesTold && held(page.Label) is { Count: > 0 } passages
+            && words.Count > 0 && words.All(word => Place(word, passages) is not null
+                // It was looked for there and does not stand there.
+                || (page.Words.Any(earlier => earlier.Contains(word, StringComparison.OrdinalIgnoreCase)) && !page.Found.Any(earlier => earlier.Contains(word, StringComparison.OrdinalIgnoreCase))))).ToList();
         if (known.Count == 0) return (action, null);
-        foreach (var url in known) _told.Add(Key(url));
+        foreach (var url in known)
+        {
+            _told.Add(Asked(url));
+            _timesTold[Key(url)] = _timesTold.GetValueOrDefault(Key(url)) + 1;
+        }
 
         var left = urls.Except(known, StringComparer.Ordinal).ToList();
         var note = $"{(left.Count == 0 ? "NOT DONE: no page was opened" : "Not opened again")}: you have read {string.Join(", ", known.Select(url => $"\"{_pages[Key(url)].Label}\""))} already with these words. " +
                    "What was found there is in TEXT_READ, by page, so take the values from it and go on with the next part. " +
+                   string.Concat(known.Take(MaxPagesQuoted).Select(url => _pages[Key(url)].Label).Select(label => $"\nFrom \"{label}\": " +
+                       string.Join(" | ", words.Take(MaxWordsQuoted).Select(word => Place(word, held(label)) is { } there ? $"\"{there}\"" : $"\"{word}\" is not on it")))) + "\n" +
                    "Send read_pages with other words to look for something else on them, or the same once more to open them again as they are.";
         if (left.Count == 0) return (null, note);
         var fields = action.Raw.EnumerateObject().Where(field => field.Name is not ("urls" or "url")).ToDictionary(field => field.Name, field => (object?)field.Value);
@@ -93,6 +110,30 @@ internal sealed class PagesRead
         }
         return words.Where(word => word.Length >= 5 && PageTimes.HasName(text, word)).MaxBy(word => word.Length);
     }
+
+    private const int MaxPagesQuoted = 8;
+    private const int MaxWordsQuoted = 4;
+
+    // "Mass number [" was written so that it finds the one with the value.
+    private static string Bare(string word) => word.Trim().Trim('[', ']', '(', ')', ':', '=', ',', '.', '"').Trim();
+
+    // Where the word stands with a value behind it, or at all, with what follows it.
+    private static string? Place(string word, IReadOnlyList<string> passages)
+    {
+        var name = Bare(word);
+        if (name.Length == 0) return null;
+        // "kilogram" also stands in "kilograms", as it does for the search on the page.
+        var end = name.Length >= 4 ? "" : @"(?!\w)";
+        var places = passages.SelectMany(passage => Regex.Matches(passage, $@"(?<!\w){Regex.Escape(name)}{end}", RegexOptions.IgnoreCase).Select(match => (Text: passage[match.Index..Math.Min(passage.Length, match.Index + name.Length + AfterWord)], Same: match.Value == name))).ToList();
+        if (places.Count == 0) return null;
+        // The line with the value: "Discovery Joint Institute (1999)", not "Discovery of the elements in the late 1940s".
+        int Worth((string Text, bool Same) place) => (place.Text[name.Length..].Any(char.IsAsciiDigit) ? 2 : 0) + (ValueInBrackets.IsMatch(place.Text[name.Length..]) ? 2 : 0) + (place.Same ? 1 : 0);
+        var (text, _) = places.MaxBy(Worth);
+        return text.Length < name.Length + AfterWord ? text : text[..(text.LastIndexOf(' ') is var space && space > name.Length ? space : text.Length)] + "…";
+    }
+
+    private static readonly Regex ValueInBrackets = new(@"[(\[]\d{3,}[)\]]", RegexOptions.Compiled);
+    private const int AfterWord = 120;
 
     private static string Around(string text, string words)
     {

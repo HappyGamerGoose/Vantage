@@ -68,6 +68,8 @@ internal sealed class LlmCapabilities
     public Dictionary<string, bool> SuppressThinking { get; set; } = new();
     /// <summary>Models that think out of sight. true = the provider accepts `reasoning_effort`.</summary>
     public Dictionary<string, bool> HiddenThinking { get; set; } = new();
+    /// <summary>How each model is told not to think, where the first way did nothing.</summary>
+    public Dictionary<string, int> ThinkingOffBy { get; set; } = new();
     public List<string> UseMaxCompletionTokens { get; set; } = new();
     public List<string> OmitTemperature { get; set; } = new();
 

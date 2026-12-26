@@ -279,11 +279,18 @@ public static class CommonUtils
     /// times with growing pauses, counted apart from the other attempts. Other
     /// transient errors get a short 1s backoff. Returns the empty string when
     /// the model answered with nothing, and throws when no attempt worked.
+    /// When the internet is gone, it waits for it as long as
+    /// <paramref name="connectionPatience"/> says, which is not at all by default.
     /// </summary>
+    /// <param name="onConnectionLost">Told before each pause how long the connection has been gone.</param>
     public static async Task<string> CallLlmSafeAsync(
         LmmAgent agent, double temperature = 0.0, int maxNewTokens = 4096,
-        int maxRetries = 8, int serverErrorRetries = 4, CancellationToken ct = default)
+        int maxRetries = 8, int serverErrorRetries = 4, CancellationToken ct = default,
+        TimeSpan connectionPatience = default, Action<TimeSpan>? onConnectionLost = null)
     {
+        var provider = agent.Engine.BaseUrl;
+        long? connectionLostSince = null;
+        var (connectionTries, brokenOff, ranOutOfTime) = (0, 0, false);
         string lastPlan = "";
         Exception? lastError = null;
         var attemptsMade = 0;
@@ -296,6 +303,9 @@ public static class CommonUtils
             try
             {
                 var resp = await agent.GetResponseAsync(temperature, maxNewTokens, ct);
+                ConnectionLoss.NoteAnswer(provider);
+                if (connectionLostSince is { } since)
+                    LogDiagnostic("llm-connection-back", $"tries={connectionTries} gone={(Environment.TickCount64 - since) / 1000}s");
                 if (!string.IsNullOrEmpty(resp.Text)) return resp.Text;
                 lastPlan = ""; // engine returned empty content
                 break;
@@ -333,6 +343,16 @@ public static class CommonUtils
             catch (OperationCanceledException) { throw; }
             catch (LmmProviderException pex)
             {
+                if (pex.FromProvider) ConnectionLoss.NoteAnswer(provider);
+                // A request that was out when the connection went hears nothing more until its
+                // time is up. The next one shows whether there is a connection.
+                else if (pex.HttpStatus == 408 && !ranOutOfTime && ConnectionLoss.PatienceFor(provider, connectionPatience) > TimeSpan.Zero)
+                {
+                    ranOutOfTime = true;
+                    LogDiagnostic("llm-timeout-retry", $"after={(Environment.TickCount64 - attemptStarted) / 1000}s");
+                    attempt--;
+                    continue;
+                }
                 if (ContextWindowLimits.IsContextLimitExceeded(pex.HttpStatus, pex.RawBody, pex.Message) && attempt < maxRetries)
                 {
                     LogDiagnostic("llm-context-limit-exceeded",
@@ -373,6 +393,25 @@ public static class CommonUtils
             {
                 lastPlan = ex.Message;
                 lastError = ex;
+                var isGone = ConnectionLoss.IsGone(ex);
+                // Broken off while it was gone a moment ago is the same trouble still.
+                if (isGone) brokenOff = 0;
+                var patience = ConnectionLoss.PatienceFor(provider, connectionPatience);
+                if (patience > TimeSpan.Zero && (isGone || (ConnectionLoss.BrokeOff(ex) && ++brokenOff <= ConnectionLoss.MaxBrokenOff)))
+                {
+                    var gone = TimeSpan.FromMilliseconds(Environment.TickCount64 - (connectionLostSince ??= attemptStarted));
+                    if (gone < patience)
+                    {
+                        var pause = ConnectionLoss.Pause(++connectionTries);
+                        LogDiagnostic("llm-connection-lost", $"try={connectionTries} gone={gone.TotalSeconds:F0}s wait={pause.TotalSeconds:F0}s error={Truncate(ex.Message, 160)}");
+                        onConnectionLost?.Invoke(gone);
+                        await Task.Delay(pause, ct);
+                        attempt--;
+                        continue;
+                    }
+                    lastPlan = $"there was no connection to it for {(gone.TotalMinutes < 2 ? "a minute" : $"{(int)gone.TotalMinutes} minutes")}. {ex.Message}";
+                    break;
+                }
                 if (attempt >= maxRetries) break;
                 await Task.Delay(1000, ct);
             }

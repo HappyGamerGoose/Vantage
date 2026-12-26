@@ -49,6 +49,7 @@
     <Compile Include="..\Services\Agent\ActionWalk.cs" Link="ActionWalk.cs" />
     <Compile Include="..\Services\Agent\OutboundData.cs" Link="OutboundData.cs" />
     <Compile Include="..\Services\Agent\PromptInjection.cs" Link="PromptInjection.cs" />
+    <Compile Include="..\Services\Agent\WindowCover.cs" Link="WindowCover.cs" />
     <Compile Include="..\Services\Agent\ShellDialect.cs" Link="ShellDialect.cs" />
     <Compile Include="..\Services\Agent\SystemFacts.cs" Link="SystemFacts.cs" />
     <Compile Include="..\Services\Agent\ScreenGrab.cs" Link="ScreenGrab.cs" />
@@ -56,6 +57,7 @@
     <Compile Include="..\Services\Agent\ScreenshotDiffer.cs" Link="ScreenshotDiffer.cs" />
     <Compile Include="..\Services\Agent\ScreenshotDiff.cs" Link="ScreenshotDiff.cs" />
     <Compile Include="..\Services\Agent\LlmHedging.cs" Link="LlmHedging.cs" />
+    <Compile Include="..\Services\Agent\ConnectionLoss.cs" Link="ConnectionLoss.cs" />
     <Compile Include="..\Services\Agent\FactLedger.cs" Link="FactLedger.cs" />
     <Compile Include="..\Services\Agent\ActionRecipes.cs" Link="ActionRecipes.cs" />
     <Compile Include="..\Services\Agent\FinalCheck.cs" Link="FinalCheck.cs" />
@@ -66,6 +68,12 @@
     <Compile Include="..\Services\Agent\OpenAgain.cs" Link="OpenAgain.cs" />
     <Compile Include="..\Services\Agent\ReplyLines.cs" Link="ReplyLines.cs" />
     <Compile Include="..\Services\Agent\RowCheck.cs" Link="RowCheck.cs" />
+    <Compile Include="..\Services\Agent\RowOrder.cs" Link="RowOrder.cs" />
+    <Compile Include="..\Services\Agent\TableTotals.cs" Link="TableTotals.cs" />
+    <Compile Include="..\Services\Agent\RefusedValues.cs" Link="RefusedValues.cs" />
+    <Compile Include="..\Services\Agent\SearchesDone.cs" Link="SearchesDone.cs" />
+    <Compile Include="..\Services\Agent\StuckThinking.cs" Link="StuckThinking.cs" />
+    <Compile Include="..\Services\Agent\ChatNamer.cs" Link="ChatNamer.cs" />
     <Compile Include="..\Services\Agent\ShellPanels.cs" Link="ShellPanels.cs" />
     <Compile Include="..\Services\Agent\OwnerText.cs" Link="OwnerText.cs" />
     <Compile Include="..\Services\Agent\Chord.cs" Link="Chord.cs" />
@@ -73,6 +81,9 @@
     <Compile Include="..\Services\Agent\ProgressGuard.cs" Link="ProgressGuard.cs" />
     <Compile Include="..\Services\Agent\MissingApps.cs" Link="MissingApps.cs" />
     <Compile Include="..\Services\Agent\MissingPages.cs" Link="MissingPages.cs" />
+    <Compile Include="..\Services\Agent\PageOpening.cs" Link="PageOpening.cs" />
+    <Compile Include="..\Services\Agent\DocumentWriter.cs" Link="DocumentWriter.cs" />
+    <Compile Include="..\Services\Agent\EditControl.cs" Link="EditControl.cs" />
     <Compile Include="..\Services\Agent\LastReport.cs" Link="LastReport.cs" />
     <Compile Include="..\Services\Agent\SavedFileCheck.cs" Link="SavedFileCheck.cs" />
     <Compile Include="..\Services\Agent\PageFigures.cs" Link="PageFigures.cs" />
