@@ -166,9 +166,14 @@ internal static class DaySpan
     {
         if (Shows(await hand.TextAsync(), field, date)) return null;
         var opened = false;
+        var turning = false;
         for (var misses = 0; hand.Used(field) < MaxClicks;)
         {
-            var page = await hand.SettledAsync();
+            // "Previous" and "Next" stay where they are while the years slide past, so on a
+            // long way to a year they are clicked on without waiting for the page to rest.
+            var page = turning ? See(await hand.ControlsAsync()) : await hand.SettledAsync();
+            if (turning && (page.Kind != Kind.Years || page.YearButton(date.Year) is not null)) page = await hand.SettledAsync();
+            turning = false;
             if (page.Kind == Kind.Closed && opened && await hand.UntilAsync(async () => Shows(await hand.TextAsync(), field, date))) return null;
             var next = page.Kind switch
             {
@@ -183,6 +188,7 @@ internal static class DaySpan
             if (await hand.UntilAsync(async () => See(await hand.ControlsAsync()).Names != page.Names))
             {
                 misses = 0;
+                turning = page.Kind == Kind.Years && next.Name is "Previous" or "Next";
                 continue;
             }
             if (++misses < MaxMisses) continue;

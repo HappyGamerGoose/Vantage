@@ -113,6 +113,8 @@ internal sealed class RepeatGuard
             (clicked is null ? "" : $"If \"{clicked}\" stands above the others, it is the heading of this list: it is chosen already, and clicking it only goes back. ") +
             (clicked is null || untried.Count == 0 ? "Take another way to what you need. " : $"Not tried on this screen yet: {string.Join(", ", untried)}. If one of them is the next part of what you need, click that. ") +
             (Rounds >= LeaveLoopAt ? "If this part cannot be done, leave it: go on with the next part of the task, and list this one in not_done at the end. " : "") +
+            (controls.Count > 0 && action.GetInt("control") is { } tab && tab >= 0 && tab < controls.Count && controls[tab].Role == "tab-item"
+                ? $"What your files hold is in {FilesWritten.Header}, all of them at once, so there is no need to go from tab to tab. " : "") +
             "The run stops if this goes on.";
     }
 

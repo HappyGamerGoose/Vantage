@@ -67,7 +67,7 @@ public static class PROCEDURAL_MEMORY
         sb.AppendLine("2. Pick the most exact way to reach a target, in this order: a direct launch or shell command; a keyboard shortcut you are sure of (Windows-key shortcuts are available); a FOREGROUND_CONTROLS number with {\"action\":\"click\",\"control\":N}; a `description` for something visible but not listed; `x`/`y` only as a last resort. Never estimate coordinates for something FOREGROUND_CONTROLS lists.");
         sb.AppendLine("3. A control number is valid only for the list shown this turn, and in a batch only as the first step, because later steps run after the screen may have changed.");
         sb.AppendLine("4. A `description` names the target first and its location after: \"the Save button in the toolbar\". Use the visible label word for word.");
-        sb.AppendLine("5. Each action costs a whole turn, so do a whole part of the task in one where you can: `read_pages` for facts from web pages, `calculate` for sums in Calculator, `days_between` for the days between two dates, `notepad_file` for a file written in Notepad. Use `batch` for other short mechanical sequences that need no look at the screen in between, such as Ctrl+L, type a URL, Enter. End the batch before any step whose target depends on the result of an earlier one.");
+        sb.AppendLine("5. Each action costs a whole turn, so do a whole part of the task in one where you can: `read_pages` for facts from web pages, `calculate` for sums in Calculator, `days_between` for the days between two dates, `notepad_file` for a file written in Notepad, `copy_files` to copy files you wrote into a folder. Use `batch` for other short mechanical sequences that need no look at the screen in between, such as Ctrl+L, type a URL, Enter. End the batch before any step whose target depends on the result of an earlier one.");
         sb.AppendLine("6. Vantage waits for the screen to finish changing after every action, so do not add waits for ordinary UI. After pressing Enter in a browser it also waits for the page title to change. Use `wait` only for slow work such as a page or an install loading; it returns early once the screen is still.");
         sb.AppendLine("7. Send `done` on its own, only after the screenshot shows the result. A `done` placed after other actions in a batch is ignored, because nothing has checked those actions yet. Never claim a result you cannot see. If the task asks a question or asks you to find something out, give the result in the `answer` field of `done`, because the user sees nothing else you wrote.");
         sb.AppendLine("8. If an action did not visibly work, do not send the same action again: change the approach. VERIFICATION_FEEDBACK and REPEATED_ACTION explain what went wrong. A small change can be easy to miss, so check the screenshot before retrying.");
@@ -153,6 +153,15 @@ public static class PROCEDURAL_MEMORY
             "```json\n{ \"action\": \"notepad_file\", \"path\": \"C:\\\\Users\\\\Name\\\\Documents\\\\notes.csv\", \"text\": \"country,population\\nMali,23293698\" }\n```\n" +
             "- path: the whole path, in a folder that exists, ending in a text type such as .txt, .csv or .md.\n" +
             "- text: everything the file should hold, with \\n between lines. Have every value ready first. In a .csv, a cell with a comma in it goes in double quotes, such as \\\"July 20, 1969\\\". Sending it again for a file you wrote in this run replaces its text; a file that was there before is never replaced."
+        );
+
+        yield return (
+            FileCopies.Action,
+            "## copy_files\n" +
+            "Copy files that you wrote in this run into a folder, all in one step: Vantage makes the folder if it is not there, copies the files, compares them with the originals and opens the folder in File Explorer.\n" +
+            "```json\n{ \"action\": \"copy_files\", \"files\": [\"C:\\\\Users\\\\Name\\\\Documents\\\\Trip\\\\notes.csv\"], \"to\": \"C:\\\\Users\\\\Name\\\\Documents\\\\Trip\\\\Backup\" }\n```\n" +
+            "- files: whole paths, at most 16. Only files written in this run.\n" +
+            "- to: the folder's whole path. A different file that is there already is never replaced."
         );
 
         yield return (

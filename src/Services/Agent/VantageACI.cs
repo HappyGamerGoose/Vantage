@@ -29,7 +29,7 @@ public sealed class VantageACI
         "click_window_xy", "scroll_window", "drag_window", "set_value",
         "type_window_text", "press_window_key", "launch_app", "focus_app",
         "resize_app", "close_app", "wait", ShellDialect.Action,
-        "vantage_set_clipboard", "done", "read_text", ActionRecipes.DaysBetween
+        "vantage_set_clipboard", "done", "read_text", ActionRecipes.DaysBetween, FileCopies.Action
     };
     private readonly LMMEngine _groundingEngine;
     private readonly WindowsAutomationService.MonitorGeometry _monitor;
@@ -293,6 +293,7 @@ public sealed class VantageACI
                 "calculate"        => new ActionResult(ActionOutcome.Failed, ActionRecipes.Usage(actionName)),
                 "notepad_file"     => new ActionResult(ActionOutcome.Failed, ActionRecipes.Usage(actionName)),
                 "days_between"     => await CountDaysAsync(action, ct),
+                "copy_files"       => await CopyFilesAsync(action, ct),
                 "save_to_knowledge"=> HandleSaveToKnowledge(action),
 
                 // ── Vantage-specific clipboard write is async (uses SetClipboardText
@@ -1751,6 +1752,51 @@ public sealed class VantageACI
         LastReadExcerpts = new[] { answer };
         _reads.Add(new TextRead(span.Title, span.Text, false, LastReadExcerpts, false, true, true, Array.Empty<string>(), _ => true));
         return new ActionResult(ActionOutcome.Success, answer);
+    }
+
+    private readonly FileCopies _copies = new();
+
+    /// <summary>The files this run wrote, however it wrote them.</summary>
+    internal Func<IReadOnlyCollection<string>>? WrittenFiles { get; set; }
+
+    /// <summary>The copies made since this was last asked for.</summary>
+    internal IReadOnlyList<string> TakeCopies()
+    {
+        var made = _newCopies.ToList();
+        _newCopies.Clear();
+        return made;
+    }
+
+    private readonly List<string> _newCopies = new();
+
+    /// <summary>Copies files of this run into a folder and opens it, so that the copies are seen.</summary>
+    private async Task<ActionResult> CopyFilesAsync(AgentAction action, CancellationToken ct)
+    {
+        var to = action.GetString("to");
+        var written = WrittenFiles?.Invoke() ?? Array.Empty<string>();
+        var roots = new[] { Environment.SpecialFolder.MyDocuments, Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.MyPictures }.Select(Environment.GetFolderPath).ToList();
+        IReadOnlyList<string> copies;
+        string? problem;
+        try
+        {
+            (copies, problem) = await Task.Run(() => _copies.Copy(ActionRecipes.Strings(action, "files", "file"), to, written, roots), ct);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            (copies, problem) = (Array.Empty<string>(), $"the files could not all be copied: {ex.Message}");
+        }
+        CommonUtils.LogDiagnostic("files-copied", $"copies={copies.Count} refused={problem is not null}");
+        if (problem is not null) return new ActionResult(ActionOutcome.Failed, problem);
+        _newCopies.AddRange(copies);
+        var folder = Path.GetDirectoryName(copies[0])!;
+        var opened = await DoLaunchAppAsync(new AgentAction
+        {
+            Action = "launch_app",
+            Raw = System.Text.Json.JsonSerializer.SerializeToElement(new { action = "launch_app", executable = folder }),
+        }, ct);
+        return new ActionResult(ActionOutcome.Success,
+            $"Vantage copied {copies.Count} {(copies.Count == 1 ? "file" : "files")} into {folder}, and each is the same as its original: {string.Join(", ", copies.Select(copy => Path.GetFileName(copy)))}." +
+            (opened.Outcome == ActionOutcome.Success ? " The folder is open in File Explorer." : ""));
     }
 
     /// <summary>A file step whose failure counts against notepad_file, unless the path itself was refused.</summary>

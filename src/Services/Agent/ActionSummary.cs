@@ -31,6 +31,7 @@ internal static class ActionSummary
             ShellDialect.Action => $"Running a {ShellDialect.Name} command",
             "read_text" => "Reading the window",
             ActionRecipes.DaysBetween => "Counting days in Calculator",
+            FileCopies.Action => "Copying files",
             "list_windows" or "get_window_state" or "list_apps" or "list_processes" or "frontmost_app" or "displays" or "cursor_position" => "Checking what is open",
             "wait" or "wait_for_app" => "Waiting",
             "screenshot" => "Looking at the screen",

@@ -933,7 +933,7 @@ internal static class FastPathPolicy
             case "type_text" or "type_window_text" or "set_value"
                 or "key" or "press_key" or "press_window_key" or "click_element"
                 or "launch_app" or "focus_app" or "resize_app" or "close_app" or "read_text"
-                or ShellDialect.Action or "done" or "wait" or "vantage_set_clipboard" or ActionRecipes.DaysBetween:
+                or ShellDialect.Action or "done" or "wait" or "vantage_set_clipboard" or ActionRecipes.DaysBetween or FileCopies.Action:
                 return true;
 
             default:

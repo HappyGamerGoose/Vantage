@@ -118,6 +118,9 @@ public sealed class Worker
 
     // The last step worked and brought nothing that needs weighing up.
     private bool _plainStepDone;
+
+    // What the files of this run hold, as the model was last told.
+    private string _filesBlock = string.Empty;
     private bool _justScrolled;
     private readonly ScrollReach _scrollReach = new();
     private string _lastWindowText = "";
@@ -233,6 +236,7 @@ public sealed class Worker
         _aci = aci;
         _textOnly = textOnly;
         _aci.TextOnly = textOnly;
+        _aci.WrittenFiles = () => OutputFiles().Where(file => file.Bytes is not null).Select(file => file.Path).ToList();
         _monitor = monitor;
         _taskContext = new PersistentTaskContext(taskContextKey);
 
@@ -821,6 +825,12 @@ public sealed class Worker
         sbGen.AppendLine(_taskContext.BuildPromptBlock());
         var factsBlock = _facts.BuildPromptBlock();
         if (factsBlock.Length > 0) sbGen.AppendLine(factsBlock);
+        _filesBlock = FilesWritten.Block(await Task.Run(OutputFiles, ct));
+        if (_filesBlock.Length > 0)
+        {
+            sbGen.AppendLine(_filesBlock);
+            ScanForInjection(_filesBlock, "a file of this run");
+        }
         if (_replyLines.PromptBlock() is { Length: > 0 } ownLines) sbGen.AppendLine(ownLines);
         if (_earlierConversation.Length > 0)
         {
@@ -1169,7 +1179,8 @@ public sealed class Worker
         if (SavedFileTitle.PathTyped(action) is { } pathTyped) _pathTyped = pathTyped;
 
         var scrolls = RepeatGuard.IsScroll(action);
-        var repeats = _repeats.Register(action, controls, countScrolls: _textOnly, text: _textOnly && !leftOut ? _lastWindowText : null);
+        var repeats = _repeats.Register(action, controls, countScrolls: _textOnly, text: _textOnly && !leftOut ? _lastWindowText
+            : _textOnly ? null : FilesWritten.SwitchesDocument(action, controls, worldState.ForegroundTitle, _filesBlock));
         // Launching an app that came up a moment ago is never progress. Calculator was
         // in front from the first launch on, and it was launched four more times.
         var alreadyOpen = repeats >= 2 && RepeatGuard.LaunchesWhatIsInFront(action, worldState.ForegroundTitle, worldState.ForegroundProcess);
@@ -1822,6 +1833,7 @@ public sealed class Worker
         if (calculatorSums.Count > 0 && result.Outcome == ActionOutcome.Success) _calculatorSumUnread = calculatorSums[^1];
         if (_aci.SavedPath is { } savedInStep) _savedInStep = savedInStep;
         _record.Ran(action, _aci.ToolOutput);
+        foreach (var copy in _aci.TakeCopies()) _record.PathsInCommands.Add(copy);
         _sumsInPowerShell |= result.Outcome == ActionOutcome.Success && RequiredToolUse.WorksOutSums(action);
         // Looking at Calculator, as for its date page, is not doing a sum in it.
         _sumsInCalculator |= calculatorSums.Count > 0

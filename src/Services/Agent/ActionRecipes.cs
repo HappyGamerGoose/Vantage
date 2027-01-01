@@ -109,6 +109,12 @@ internal static class ActionRecipes
     internal static List<string> Strings(AgentAction action, string list, string single)
     {
         var values = action.GetStringList(list);
+        // One model sent the whole list as a text: "[\"https://…\", \"https://…\"]".
+        if (values.Count == 0 && action.GetString(list)?.Trim() is { } written && written.StartsWith('[') && written.EndsWith(']'))
+        {
+            try { values = JsonSerializer.Deserialize<List<string>>(written)?.Where(value => !string.IsNullOrWhiteSpace(value)).ToList() ?? values; }
+            catch (JsonException) { /* it is taken as one entry */ }
+        }
         if (values.Count == 0 && (action.GetString(list) ?? action.GetString(single)) is { Length: > 0 } one) values = new List<string> { one };
         return values.Select(value => value.Trim()).Where(value => value.Length > 0).ToList();
     }

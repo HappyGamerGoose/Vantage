@@ -2768,6 +2768,72 @@ if (args.Contains("--progress-self-test", StringComparer.OrdinalIgnoreCase))
     Expect("a page that is a file is waited for as a page", WindowsAppManager.BrowserWithAddress("chrome file:///C:/a%20b/report.html") is { Program: "chrome", Address: "file:///C:/a%20b/report.html" }
         && WindowsAppManager.WebAddress("file:///C:/a/report.html") is not null && WindowsAppManager.WebAddress("file:///C:/a/report.csv") is null && WindowsAppManager.WebAddress("C:\\a\\report.html") is null);
 
+    // What the run's files hold, and going from tab to tab to see it.
+    var orbiters = new OutputFile(@"C:\T\Shuttle test\orbiters.csv", "Rank,Orbiter\r\n1,Endeavour\r\n", 27);
+    var summaryFile = new OutputFile(@"C:\T\Shuttle test\summary.txt", "135\n21152", 9);
+    var filesTold = FilesWritten.Block(new[] { orbiters, summaryFile, new OutputFile(@"C:\T\Shuttle test\Checked\summary.txt", "135\n21152", 9), new OutputFile(@"C:\T\gone.txt", null, null) });
+    Expect("the files of the run are told whole", filesTold.Contains("orbiters.csv, 27 bytes]\nRank,Orbiter\n1,Endeavour\n[", StringComparison.Ordinal) && filesTold.Contains("summary.txt, 9 bytes]\n135\n21152\n", StringComparison.Ordinal)
+        && filesTold.Contains(@"Checked\summary.txt, 9 bytes] the same as C:\T\Shuttle test\summary.txt", StringComparison.Ordinal) && !filesTold.Contains("gone.txt", StringComparison.Ordinal), filesTold);
+    Expect("none are told when there are none", FilesWritten.Block(Array.Empty<OutputFile>()) == "" && FilesWritten.Block(new[] { new OutputFile(@"C:\T\gone.txt", null, null) }) == "");
+    var longFiles = FilesWritten.Block(Enumerable.Range(0, 8).Select(i => new OutputFile($@"C:\T\{i}.html", new string((char)('a' + i), 9_000), 9_000)).ToList());
+    Expect("long ones are cut, and said to be", longFiles.Length < 7_500 && longFiles.Contains("the first 2000 of 9000 characters; the file itself is whole", StringComparison.Ordinal) && longFiles.Contains("the first 0 of 9000", StringComparison.Ordinal), longFiles.Length);
+    var notepadTabs = new List<UiControl> { new("summary.txt. Unmodified.", "tab-item", true, false, 0, 0, 90, 20), new("Close Tab", "button", true, false, 90, 0, 20, 20), new("orbiters.csv. Unmodified.", "tab-item", true, false, 120, 0, 90, 20) };
+    (int Held, int Steps) TabToTab(string files, bool detours)
+    {
+        var guard = new RepeatGuard();
+        for (var step = 1; step <= 60; step++)
+        {
+            var (at, to) = step % 2 == 0 ? ("summary.txt - Notepad", 2) : ("orbiters.csv - Notepad", 0);
+            // The refused command and the list of windows in between, which hid the loop.
+            if (detours && step % 5 == 0) guard.Register(Act("{\"action\":\"list_windows\"}"), notepadTabs);
+            var tab = Act($"{{\"action\":\"click\",\"control\":{to}}}");
+            var repeats = guard.Register(tab, notepadTabs, text: FilesWritten.SwitchesDocument(tab, notepadTabs, at, files));
+            if (repeats >= RepeatGuard.RefuseAt || guard.Rounds >= RepeatGuard.RefuseAt) return (step, 0);
+        }
+        return (0, 60);
+    }
+    Expect("going from tab to tab is stopped, detours and all", TabToTab(filesTold, true).Held is > 0 and <= 10 && TabToTab(filesTold, false).Held is > 0 and <= 10, TabToTab(filesTold, true));
+    Expect("it went unseen before", TabToTab("", true).Held == 0, TabToTab("", true));
+    Expect("only tabs of Notepad count, with nothing unsaved", FilesWritten.SwitchesDocument(Act("{\"action\":\"click\",\"control\":0}"), notepadTabs, "K2 - Google Chrome", filesTold) is null
+        && FilesWritten.SwitchesDocument(Act("{\"action\":\"click\",\"control\":0}"), notepadTabs, "*a.txt - Notepad", filesTold) is null && FilesWritten.SwitchesDocument(Act("{\"action\":\"click\",\"control\":1}"), notepadTabs, "a.txt - Notepad", filesTold) is null);
+
+    // Copies of the run's own files.
+    void Copying()
+    {
+        var home = Path.Combine(Path.GetTempPath(), $"vantage-copies-{Environment.ProcessId}");
+        var (own, elsewhere) = (Path.Combine(home, "Trip"), Path.Combine(home, "Elsewhere"));
+        Directory.CreateDirectory(own);
+        Directory.CreateDirectory(elsewhere);
+        try
+        {
+            string Put(string folder, string name, string text) { var path = Path.Combine(folder, name); File.WriteAllText(path, text); return path; }
+            var (notes, table, other) = (Put(own, "notes.txt", "one"), Put(own, "table.csv", "a,b"), Put(own, "private.txt", "secret"));
+            var script = Put(own, "run.ps1", "exit");
+            var mine = new List<string> { notes, table, script };
+            var copies = new FileCopies();
+            var backup = Path.Combine(own, "Checked");
+            (IReadOnlyList<string> Copies, string? Problem) Try(string to, params string[] files) => copies.Copy(files, to, mine, new[] { Path.Combine(home, "Documents") });
+            var first = Try(backup, notes, "table.csv");
+            Expect("files of the run are copied into a new folder", first.Problem is null && first.Copies.Count == 2 && File.ReadAllText(Path.Combine(backup, "notes.txt")) == "one" && File.ReadAllText(Path.Combine(backup, "table.csv")) == "a,b" && File.Exists(notes), first.Problem);
+            File.WriteAllText(notes, "two");
+            Expect("its own copy is brought up to date", Try(backup, notes).Problem is null && File.ReadAllText(Path.Combine(backup, "notes.txt")) == "two");
+            Put(elsewhere, "notes.txt", "the user's");
+            var beside = Path.Combine(own, "Old");
+            Directory.CreateDirectory(beside);
+            Put(beside, "table.csv", "the user's");
+            Expect("a file that was there is never replaced, and then nothing is copied", Try(beside, notes, table).Problem?.Contains("was there before") == true && File.ReadAllText(Path.Combine(beside, "table.csv")) == "the user's" && !File.Exists(Path.Combine(beside, "notes.txt")));
+            Expect("files the run did not write are left alone", Try(backup, other).Problem?.Contains("not a file that you wrote") == true && Try(backup, "private.txt").Problem is not null && !File.Exists(Path.Combine(backup, "private.txt")));
+            Expect("so are programs", Try(backup, script).Problem is not null && !File.Exists(Path.Combine(backup, "run.ps1")));
+            Expect("and folders that are not the user's", new[] { elsewhere, @"\\server\share", @"C:\", own + @"\..\Elsewhere", "Checked", "", own + @"\Startup\x", own + ":x" }.All(to => Try(to, notes).Problem is not null) && File.ReadAllText(Path.Combine(elsewhere, "notes.txt")) == "the user's");
+            Expect("the user's own folders are", Try(Path.Combine(home, "Documents", "New"), notes).Problem is null && Try(Path.Combine(home, "Documentsx"), notes).Problem is not null);
+            Expect("a file is not copied onto itself", Try(own, notes).Problem?.Contains("already") == true && Try(backup).Problem == FileCopies.Usage);
+        }
+        finally { Directory.Delete(home, recursive: true); }
+    }
+    Copying();
+    Expect("a list sent as a text is a list", ActionRecipes.Expand(Act("{\"action\":\"read_pages\",\"urls\":\"[\\\"https://a.org/1\\\", \\\"https://a.org/2\\\"]\",\"find\":[\"x\"]}")).GetActionList("steps").Count == 4
+        && ActionRecipes.Strings(Act("{\"action\":\"read_pages\",\"find\":\"[citation needed]\"}"), "find", "find").SequenceEqual(new[] { "[citation needed]" }));
+
     // Replies that need no long thinking.
     Expect("a step that only moves about needs none", new[] { "{\"action\":\"click\",\"control\":1}", "{\"action\":\"press_key\",\"combo\":\"tab\"}", "{\"action\":\"launch_app\",\"executable\":\"calc\"}",
         "{\"action\":\"batch\",\"steps\":[{\"action\":\"key\",\"keys\":[\"ctrl\",\"s\"]},{\"action\":\"wait\"}]}" }.All(json => PlainStep.Is(Act(json))));
@@ -2955,6 +3021,8 @@ if (args.Contains("--progress-self-test", StringComparer.OrdinalIgnoreCase))
         var fresh = new FakeCalendar();
         var span = Count(fresh, "July 20, 1969", "December 11, 1972");
         Expect("both dates are set and the days read", span is { Days: 1240, Problem: "" } && fresh.From == new DateOnly(1969, 7, 20) && fresh.To == new DateOnly(1972, 12, 11) && span.Clicks <= 30 && fresh.ElapsedMs < 20_000, $"{span} {fresh.ElapsedMs}ms");
+        var (rested, far) = (fresh.ElapsedMs, new FakeCalendar { MovesForMs = 500 });
+        Expect("a long way through the years is not waited for at each page", Count(far, "1953-05-29", "1978-05-08") is { Days: 9110 } && far.ElapsedMs < 14_000, $"{rested} {far.ElapsedMs}");
         Expect("also from the dates the run got stuck on", Count(new FakeCalendar { From = new(1969, 7, 20), To = new(1968, 12, 2) }, "1969-07-20", "1972-12-11") is { Days: 1240 });
         Expect("dates that are there already need no click", Count(new FakeCalendar { From = new(1969, 7, 20), To = new(1972, 12, 11) }, "1969-07-20", "1972-12-11") is { Days: 1240, Clicks: 0 });
         Expect("the first days of a month and a leap day are found", Count(new FakeCalendar(), "2001-02-03", "2004-02-29") is { Days: 1121 } && Count(new FakeCalendar(), "2026-11-01", "2027-01-31") is { Days: 91 });
