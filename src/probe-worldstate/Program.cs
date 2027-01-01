@@ -2742,6 +2742,38 @@ if (args.Contains("--progress-self-test", StringComparer.OrdinalIgnoreCase))
     Expect("a page still filling in is read again for a missing word", PageTextReader.ReadAgain(new string('a', 18_174), 0, new[] { "Religion" }) && PageTextReader.ReadAgain(new string('a', 119_881), 18_174, new[] { "Religion" })
         && !PageTextReader.ReadAgain(new string('a', 120_432), 119_881, new[] { "Religion" }) && !PageTextReader.ReadAgain("Religion", 0, new[] { "religion " }) && !PageTextReader.ReadAgain("", 0, new[] { "a" }));
 
+    // Pages loaded side by side.
+    AgentAction Pages(params string[] urls) => ActionRecipes.Expand(Act(JsonSerializer.Serialize(new { action = "read_pages", urls, find = new[] { "Height" } })));
+    PagesAhead? AheadOf(AgentAction batch) => PagesAhead.For(batch.GetActionList("steps"));
+    Expect("several pages are opened together", AheadOf(Pages("https://a.org/1", "https://a.org/2")) is { } together && together.Has("https://a.org/1") && together.Has("https://a.org/2") && !together.Has("https://a.org/3") && !together.IsOpen);
+    Expect("one page is opened as before", AheadOf(Pages("https://a.org/1")) is null && AheadOf(sumsDone) is null && AheadOf(fileMade) is null);
+    Expect("so are an address with a quote in it and a page opened to work in", AheadOf(Pages("https://a.org/1", "https://a.org/\"2")) is null
+        && AheadOf(Act("{\"action\":\"batch\",\"steps\":[{\"action\":\"launch_app\",\"executable\":\"https://a.org/1\"},{\"action\":\"launch_app\",\"executable\":\"https://a.org/2\"}]}")) is null);
+    Expect("the page read last is the tab in front", PagesAhead.InTabOrder(new[] { "a", "b", "c" }).SequenceEqual(new[] { "c", "a", "b" }));
+    Expect("a tab is told by its name", PagesAhead.IsTabOf("Denali - Wikipedia and 8 more pages - Personal - Microsoft\u200B Edge", "Denali - Wikipedia - Memory usage - 106 MB")
+        && PagesAhead.IsTabOf("K2 - Wikipedia - Google Chrome", "K2 - Wikipedia") && PagesAhead.IsTabOf("K2 - Wikipedia - Google Chrome - Sam", "K2 - Wikipedia"));
+    Expect("and not taken for another", !PagesAhead.IsTabOf("K2 - Wikipedia - Google Chrome", "K2 (film) - Wikipedia") && !PagesAhead.IsTabOf("Denali - Wikipedia - Google Chrome", "K2 - Wikipedia") && !PagesAhead.IsTabOf("", "K2") && !PagesAhead.IsTabOf("K2 - Google Chrome", ""));
+    Expect("a page that has grown is read again", PagesAhead.HasGrown(7_687, 43_011) && PagesAhead.HasGrown(0, 500) && !PagesAhead.HasGrown(43_011, 43_011) && !PagesAhead.HasGrown(43_011, 43_300) && !PagesAhead.HasGrown(78_404, 68_370));
+    Expect("Windows' choice of browser is understood", PagesAhead.BrowserOf("ChromeHTML.ABC") == "chrome" && PagesAhead.BrowserOf("MSEdgeHTM") == "msedge" && PagesAhead.BrowserOf("FirefoxURL-308046B0AF4A39CB") is null && PagesAhead.BrowserOf(null) is null);
+    Expect("a page just opened has to hold still for longer", !PageTextReader.IsSettled(8_558, 8_558, 400, steadyMs: 400, ageMs: 1_500) && PageTextReader.IsSettled(43_530, 43_530, 900, steadyMs: 900, ageMs: 2_500)
+        && PageTextReader.IsSettled(43_530, 43_530, 100, steadyMs: 100, ageMs: 5_000) && !PageTextReader.IsSettled(43_530, 8_558, 0, steadyMs: 0, ageMs: 5_000));
+
+    // Arguments in a field of their own.
+    string? Launches(string json) => LaunchArguments.InOnePiece(Act(json)) is var whole && whole.Action == "batch" ? whole.GetActionList("steps")[0].GetString("executable") : whole.GetString("executable");
+    Expect("a launch keeps its arguments", Launches("{\"action\":\"launch_app\",\"executable\":\"chrome\",\"args\":[\"file:///C:/a%20b/report.html\"]}") == "chrome file:///C:/a%20b/report.html"
+        && Launches("{\"action\":\"batch\",\"steps\":[{\"action\":\"launch_app\",\"executable\":\"notepad\",\"arguments\":[\"C:\\\\a b.txt\"]},{\"action\":\"wait\"}]}") == "notepad \"C:\\a b.txt\""
+        && Launches("{\"action\":\"launch_app\",\"executable\":\"google chrome\",\"args\":\"https://a.org\"}") == "google chrome https://a.org");
+    Expect("one without any is left as it is", Launches("{\"action\":\"launch_app\",\"executable\":\"calc\"}") == "calc" && Launches("{\"action\":\"launch_app\",\"executable\":\"calc\",\"args\":[]}") == "calc"
+        && Launches("{\"action\":\"launch_app\",\"executable\":\"C:\\\\Program Files\\\\x.exe\",\"args\":[\"-a\"]}") == "C:\\Program Files\\x.exe" && LaunchArguments.InOnePiece(startCalc) == startCalc);
+    Expect("a page that is a file is waited for as a page", WindowsAppManager.BrowserWithAddress("chrome file:///C:/a%20b/report.html") is { Program: "chrome", Address: "file:///C:/a%20b/report.html" }
+        && WindowsAppManager.WebAddress("file:///C:/a/report.html") is not null && WindowsAppManager.WebAddress("file:///C:/a/report.csv") is null && WindowsAppManager.WebAddress("C:\\a\\report.html") is null);
+
+    // Replies that need no long thinking.
+    Expect("a step that only moves about needs none", new[] { "{\"action\":\"click\",\"control\":1}", "{\"action\":\"press_key\",\"combo\":\"tab\"}", "{\"action\":\"launch_app\",\"executable\":\"calc\"}",
+        "{\"action\":\"batch\",\"steps\":[{\"action\":\"key\",\"keys\":[\"ctrl\",\"s\"]},{\"action\":\"wait\"}]}" }.All(json => PlainStep.Is(Act(json))));
+    Expect("one that reads, works out or writes does", new[] { pagesRead, sumsDone, fileMade }.All(made => !PlainStep.Is(made)) && new[] { "read_text", "run_powershell", "type_text", "calculate", "done", "get_window_state" }.All(name => !PlainStep.Is(Act($"{{\"action\":\"{name}\"}}")))
+        && !PlainStep.Is(Act("{\"action\":\"batch\",\"steps\":[]}")));
+
     // Waits that are over already.
     var fullWait = SettlePolicy.Plan(startCalc, browserInFront: false);
     Expect("a window that is up is not waited for", fullWait.NoChangeBudgetMs == 1500 && SettlePolicy.AfterResult(startCalc, fullWait, launchIsUp: true).NoChangeBudgetMs == 300 && SettlePolicy.AfterResult(startCalc, fullWait, launchIsUp: false) == fullWait);
@@ -4069,6 +4101,13 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
                 reply = flag || effort
                     ? "{\"choices\":[{\"message\":{\"content\":\"412 233\"},\"finish_reason\":\"stop\"}]}"
                     : "{\"choices\":[{\"message\":{\"content\":\"412 233\",\"reasoning\":\"Let me think about this at length.\"},\"finish_reason\":\"stop\"}]}";
+            // Thinking that only the usage numbers show, and that the right switch stops.
+            else if (model.StartsWith("unseen-", StringComparison.Ordinal))
+            {
+                var stopped = model switch { "unseen-deepseek" => byType, "unseen-qwen" => flag, _ => false };
+                reply = stopped ? "{\"choices\":[{\"message\":{\"content\":\"412 233\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":30,\"total_tokens\":130}}" : hiddenAnswer;
+                if (model == "unseen-deepseek-refuses" && byType) (status, reply) = (400, "{\"error\":{\"message\":\"Unrecognized request argument supplied: thinking\"}}");
+            }
             else if (model == "hidden")
                 reply = effort ? hiddenAnswer : hiddenCutOff;
             else if (model == "hidden-strict" && req["reasoning_effort"] is not null)
@@ -4150,7 +4189,7 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
         }
     });
 
-    async Task<(string Text, List<(string Model, bool Flag, int MaxTokens, bool Effort)> Requests, LmmResponse Response)> Call(string model, int maxTokens = 256, bool allowThinking = false)
+    async Task<(string Text, List<(string Model, bool Flag, int MaxTokens, bool Effort)> Requests, LmmResponse Response)> Call(string model, int maxTokens = 256, bool allowThinking = false, bool quick = false)
     {
         lock (seen) seen.Clear();
         var engine = LMMEngine.Create(new Vantage.Models.Provider
@@ -4159,7 +4198,7 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
         });
         var msg = new JsonObject { ["role"] = "user", ["content"] = "where is the button" };
         var response = await engine.GenerateAsync(
-            new LmmRequest { Model = model, MaxTokens = maxTokens, Messages = new List<JsonObject> { msg }, AllowThinking = allowThinking },
+            new LmmRequest { Model = model, MaxTokens = maxTokens, Messages = new List<JsonObject> { msg }, AllowThinking = allowThinking, Quick = quick },
             CancellationToken.None);
         List<(string, bool, int, bool)> snapshot;
         lock (seen) snapshot = seen.ToList();
@@ -4197,6 +4236,28 @@ if (args.Contains("--reasoning-self-test", StringComparer.OrdinalIgnoreCase))
     // the final check came back blank three times with 4096 tokens each.
     const int more = OpenAICompatEngine.HiddenThinkingAllowance;
     var wrongWays = new List<string>();
+    async Task Unseen(string what, string model, bool quick, params (string Way, bool Effort)[] expected)
+    {
+        var call = await Call(model, 2048, quick: quick);
+        var sent = call.Requests.Select(request => (request.Model == model + " by type" ? "type" : request.Flag ? "keys" : "none", request.Effort)).ToList();
+        if (call.Text.Length > 0 && sent.SequenceEqual(expected)) return;
+        wrongWays.Add(what);
+        Console.WriteLine($"  FAIL {what}: \"{call.Text}\" {string.Join(" ", sent)}");
+    }
+    foreach (var model in new[] { "unseen-deepseek", "unseen-qwen", "unseen-gemini", "unseen-deepseek-deaf", "unseen-deepseek-refuses" })
+        await Unseen("a model is first asked as usual", model, true, ("none", false));
+    await Unseen("a quick reply is asked for without thinking", "unseen-deepseek", true, ("type", false));
+    await Unseen("any other still thinks a little", "unseen-deepseek", false, ("none", true));
+    for (var call = 0; call < 4; call++) await Unseen("what works stays", "unseen-deepseek", true, ("type", false));
+    var unseenOnce = await Call("unseen-deepseek", 2048, allowThinking: true, quick: true);
+    if (unseenOnce.Requests is not [{ Model: "unseen-deepseek", Flag: false }]) wrongWays.Add("a stuck run may think after all");
+    await Unseen("other models have the other switch", "unseen-qwen", true, ("keys", false));
+    await Unseen("a model without a switch is left alone", "unseen-gemini", true, ("none", true));
+    await Unseen("one that thinks all the same is told twice", "unseen-deepseek-deaf", true, ("type", false));
+    await Unseen("one that thinks all the same is told twice (2)", "unseen-deepseek-deaf", true, ("type", false));
+    await Unseen("and then no more", "unseen-deepseek-deaf", true, ("none", true));
+    await Call("unseen-deepseek-refuses", 2048, quick: true);
+    await Unseen("nor is one whose provider refuses it", "unseen-deepseek-refuses", true, ("none", true));
     async Task Asks(string what, string model, int maxTokens, string? text, params (string Way, int MaxTokens, bool Effort)[] expected)
     {
         var call = await Call(model, maxTokens);

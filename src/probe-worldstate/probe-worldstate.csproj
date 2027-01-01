@@ -58,6 +58,9 @@
     <Compile Include="..\Services\Agent\ScreenshotDiff.cs" Link="ScreenshotDiff.cs" />
     <Compile Include="..\Services\Agent\LlmHedging.cs" Link="LlmHedging.cs" />
     <Compile Include="..\Services\Agent\ConnectionLoss.cs" Link="ConnectionLoss.cs" />
+    <Compile Include="..\Services\Agent\PagesAhead.cs" Link="PagesAhead.cs" />
+    <Compile Include="..\Services\Agent\PlainStep.cs" Link="PlainStep.cs" />
+    <Compile Include="..\Services\Agent\LaunchArguments.cs" Link="LaunchArguments.cs" />
     <Compile Include="..\Services\Agent\FactLedger.cs" Link="FactLedger.cs" />
     <Compile Include="..\Services\Agent\ActionRecipes.cs" Link="ActionRecipes.cs" />
     <Compile Include="..\Services\Agent\FinalCheck.cs" Link="FinalCheck.cs" />

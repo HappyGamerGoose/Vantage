@@ -30,6 +30,8 @@ public sealed class LmmRequest
     public bool UseThinking { get; init; } = false;
     /// <summary>Lets a model whose thinking Vantage turns off think for this one reply.</summary>
     public bool AllowThinking { get; init; }
+    /// <summary>A reply that needs no thinking, from a model that is otherwise left to think out of sight.</summary>
+    public bool Quick { get; init; }
 }
 
 public sealed class LmmResponse
@@ -371,16 +373,18 @@ public sealed class OpenAICompatEngine : LMMEngine
     /// Goes on to the next way when this one does nothing. One reply with a little thinking
     /// proves nothing, but one that thought until no answer was left does.
     /// </summary>
-    private void NoteThinking(string key, int way, OpenAiReply reply)
+    private void NoteThinking(string key, int way, OpenAiReply reply, bool quick)
     {
+        // Only the numbers show the thinking of a model that does it out of sight.
+        var thinks = reply.HadReasoning || (quick && reply.Response.ThinkingTokens > 0);
         lock (CapabilitiesGate)
         {
             // A second request may have been under way when the first one's answer changed it.
             if (way == NothingStopsIt || ThinkingOffBy.GetValueOrDefault(key) != way) return;
             var (told, thought) = ToldNotToThink.GetValueOrDefault(key);
-            ToldNotToThink[key] = (++told, thought += reply.HadReasoning ? 1 : 0);
-            var inVain = reply.HadReasoning && string.IsNullOrWhiteSpace(reply.Response.Text);
-            if (!inVain && (!reply.HadReasoning || thought < 2 || thought * 2 < told)) return;
+            ToldNotToThink[key] = (++told, thought += thinks ? 1 : 0);
+            var inVain = thinks && string.IsNullOrWhiteSpace(reply.Response.Text);
+            if (!inVain && (!thinks || thought < 2 || thought * 2 < told)) return;
             ToldNotToThink.Remove(key);
             // OpenRouter has one field for every model.
             ThinkingOffBy[key] = TakesReasoningField(BaseUrl) ? NothingStopsIt : way + 1;
@@ -388,6 +392,24 @@ public sealed class OpenAICompatEngine : LMMEngine
             CommonUtils.LogDiagnostic("llm-thinking-still-on",
                 $"model={Model} way={way} next={ThinkingOffBy[key]} thought={thought}/{told} tokens_out={reply.Response.OutputTokens}; the model thinks although it was told not to");
         }
+    }
+
+    // Open models whose makers document a way to turn their thinking off, and those of them
+    // that take DeepSeek's. Asking any other only costs a refused request.
+    private static readonly System.Text.RegularExpressions.Regex HasSwitch = new(
+        "deepseek|glm|kimi|qwen|nemotron", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex TakesThinkingType = new(
+        "deepseek|glm|kimi", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// Whether to tell a model that thinks out of sight not to, for a reply that needs none.
+    /// It is never told so otherwise: nothing in its replies shows that it thinks.
+    /// </summary>
+    private bool AnswersAtOnce(string key, LmmRequest request)
+    {
+        if (!request.Quick || request.AllowThinking || !HiddenThinking.ContainsKey(key) || SuppressThinking.ContainsKey(key) || !HasSwitch.IsMatch(Model)) return false;
+        if (!TakesReasoningField(BaseUrl) && TakesThinkingType.IsMatch(Model)) ThinkingOffBy.TryAdd(key, ByThinkingType);
+        return ThinkingOffBy.GetValueOrDefault(key) != NothingStopsIt;
     }
 
     private static void RememberCapabilities()
@@ -433,6 +455,7 @@ public sealed class OpenAICompatEngine : LMMEngine
     public override async Task<LmmResponse> GenerateAsync(LmmRequest request, CancellationToken ct)
     {
         var key = $"{BaseUrl}|{Model}";
+        var quick = false;
 
         // Sends with the thinking flag and the lower reasoning effort when they
         // are known to work, and drops either for good if the provider rejects
@@ -449,7 +472,7 @@ public sealed class OpenAICompatEngine : LMMEngine
             try
             {
                 var sent = await SendOnceAsync(request, maxTokens, useFlag, useEffort, way, ct);
-                if (useFlag) NoteThinking(key, way, sent);
+                if (useFlag) NoteThinking(key, way, sent, quick);
                 return sent;
             }
             catch (LmmProviderException pex) when (useFlag && way == ByThinkingType && !TakesReasoningField(BaseUrl)
@@ -498,13 +521,15 @@ public sealed class OpenAICompatEngine : LMMEngine
         }
 
         var hiddenThinker = HiddenThinking.ContainsKey(key);
+        quick = AnswersAtOnce(key, request);
         var turnedOff = SuppressThinking.TryGetValue(key, out var learned) && learned;
         var thinkOnce = turnedOff && request.AllowThinking;
         var thinksAnyway = ThinkingOffBy.GetValueOrDefault(key) == NothingStopsIt;
         var reply = await SendAsync(
             hiddenThinker || thinkOnce || thinksAnyway ? request.MaxTokens + HiddenThinkingAllowance : request.MaxTokens,
-            turnedOff && !thinkOnce,
-            wantLowEffort: hiddenThinker || (thinksAnyway && !thinkOnce));
+            quick || (turnedOff && !thinkOnce),
+            // An effort, however low, would ask for the thinking that is being turned off.
+            wantLowEffort: !quick && (hiddenThinker || (thinksAnyway && !thinkOnce)));
 
         if (reply.Response.ThinkingTokens > 0 && !thinkOnce && !HiddenThinking.ContainsKey(key))
         {

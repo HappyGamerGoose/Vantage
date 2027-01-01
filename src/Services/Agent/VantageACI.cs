@@ -1317,6 +1317,9 @@ public sealed class VantageACI
     // The Calculator this run opened. One the user had open keeps their own sum.
     private IntPtr _calculator;
 
+    // The pages of the batch that is running, loaded side by side.
+    private PagesAhead? _pagesAhead;
+
     private async Task<ActionResult> DoLaunchAppAsync(AgentAction action, CancellationToken ct)
     {
         var executable = action.GetString("executable") ?? "";
@@ -1329,6 +1332,12 @@ public sealed class VantageACI
         var browser = WindowsAppManager.WebAddress(asked) is not null && WindowsAppManager.NamedBrowser(asked) is null
             ? BrowserPolicy.BrowserNamedIn(_taskGoal) : null;
         if (browser is not null && WindowsAppManager.BrowserWithAddress($"{browser} {asked.Trim()}") is not null) executable = $"{browser} {asked.Trim()}";
+        if (_pagesAhead is { } ahead && ahead.Has(asked) && await ahead.ShowAsync(asked, browser, ct) is { } page)
+        {
+            LaunchIsUp = page.Readable;
+            return new ActionResult(ActionOutcome.Success,
+                $"opened {asked} — window \"{page.Window.Title}\"" + (page.Readable ? "." : ". Its text cannot be read yet, so it may still be loading."));
+        }
         if (OpenAgain.InNotepad(asked, _savedByRun, _taskGoal) is { } inNotepad) executable = inNotepad;
 
         // Every launch opens one more Calculator, and the new one covers the one in use.
@@ -1350,6 +1359,7 @@ public sealed class VantageACI
         }
 
         var titlesBefore = WindowsAppManager.ListVisibleWindows().GroupBy(open => open.Handle).ToDictionary(open => open.Key, open => open.First().Title);
+        var sinceOpened = System.Diagnostics.Stopwatch.StartNew();
         var launch = await WindowsAppManager.LaunchAndFocusAppAsync(
             executable,
             timeoutMs: 8_000,
@@ -1371,7 +1381,7 @@ public sealed class VantageACI
         {
             if (isCalculator) _calculator = window.Handle;
             var isPage = WindowsAppManager.WebAddress(executable) is not null;
-            var readable = !isPage || await PageTextReader.WaitForPageAsync(window.Handle, PageLoadBudget, ct);
+            var readable = !isPage || await PageTextReader.WaitForPageAsync(window.Handle, PageLoadBudget, ct, sinceOpened);
             LaunchIsUp = SettlePolicy.IsUp(isPage, readable, titlesBefore.GetValueOrDefault(window.Handle), window.Title);
             return new ActionResult(ActionOutcome.Success,
                 $"launched and focused {executable} — window \"{window.Title}\"" + (readable ? "." : ". Its text cannot be read yet, so it may still be loading.") + RecipeHint(executable, isPage));
@@ -2205,6 +2215,8 @@ public sealed class VantageACI
         if (UnbatchableStep(steps) is { } unbatchable)
             return new ActionResult(ActionOutcome.Failed, unbatchable);
 
+        _pagesAhead = PagesAhead.For(steps);
+        var aheadReads = new List<(AgentAction Step, string Url, int Read)>();
         var summaries = new List<string>(steps.Count);
         for (var index = 0; index < steps.Count; index++)
         {
@@ -2219,6 +2231,8 @@ public sealed class VantageACI
             }
 
             var result = await ExecuteCoreAsync(step, ct);
+            if (_pagesAhead is { IsOpen: true } && _reads.Count > 0 && step.GetString("page_url") is { } readUrl && _pagesAhead.Has(readUrl) && _reads[^1].Url == readUrl)
+                aheadReads.Add((step, readUrl, _reads.Count - 1));
             // The screen the controls were read from may have changed.
             _controlsFresh = false;
             summaries.Add($"{index + 1}:{step.Action}={result.Outcome}");
@@ -2251,9 +2265,43 @@ public sealed class VantageACI
             }
         }
 
+        if (_pagesAhead is { IsOpen: true } ahead && aheadReads.Count > 0) await ReadGrownPagesAsync(ahead, aheadReads, ct);
         return new ActionResult(
             ActionOutcome.Success,
             $"batch completed {steps.Count}/{steps.Count}: {string.Join(", ", summaries)}" + BatchFindings());
+    }
+
+    /// <summary>
+    /// Goes back to the pages that were read first and reads those again that have grown
+    /// since, then leaves the last page in front, which the next turn looks at.
+    /// </summary>
+    private async Task ReadGrownPagesAsync(PagesAhead ahead, IReadOnlyList<(AgentAction Step, string Url, int Read)> done, CancellationToken ct)
+    {
+        var last = (LastReadTitle, LastReadExcerpts, LastReadUnavailable, _lastReadText);
+        var (complete, grown, front) = (0, 0, done[^1].Url);
+        foreach (var (step, url, at) in done)
+        {
+            if (complete >= PagesAhead.CompleteInARow) break;
+            if (await ahead.ShowAsync(url, null, ct) is not { } page) return;
+            front = url;
+            var now = SecretText.Redact(await PageTextReader.ReadAsync(page.Window.Handle, ReadTextBudget));
+            if (!PagesAhead.HasGrown(_reads[at].Text.Length, now.Length))
+            {
+                complete++;
+                continue;
+            }
+            complete = 0;
+            grown++;
+            LaunchIsUp = page.Readable;
+            _readProgress.Clear();
+            await DoReadTextAsync(step);
+            _reads[at] = _reads[^1];
+            _reads.RemoveAt(_reads.Count - 1);
+            if (at == done[^1].Read) last = (LastReadTitle, LastReadExcerpts, LastReadUnavailable, _lastReadText);
+        }
+        if (front != done[^1].Url) await ahead.ShowAsync(done[^1].Url, null, ct);
+        (LastReadTitle, LastReadExcerpts, LastReadUnavailable, _lastReadText) = last;
+        CommonUtils.LogDiagnostic("pages-ahead-checked", $"pages={done.Count} grown={grown}");
     }
 
     /// <summary>What a batch read and saved, which its list of steps does not say.</summary>

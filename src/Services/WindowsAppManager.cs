@@ -189,7 +189,8 @@ public static class WindowsAppManager
 
     // ─── Process actions ──────────────────────────────────────────────
 
-    public static bool LaunchApp(string executable)
+    /// <param name="alsoOpen">More addresses for the browser that is named with the first, each in a tab of its own.</param>
+    public static bool LaunchApp(string executable, IReadOnlyList<string>? alsoOpen = null)
     {
         if (string.IsNullOrWhiteSpace(executable)) return false;
         try
@@ -197,7 +198,7 @@ public static class WindowsAppManager
             var trimmed = executable.Trim();
             if (BrowserWithAddress(trimmed) is { } page)
             {
-                StartByName(page.Program, page.Arguments);
+                StartByName(page.Program, string.Join(" ", new[] { page.Arguments }.Concat(alsoOpen ?? Array.Empty<string>())));
                 return true;
             }
             if (WholeAddress.IsMatch(trimmed) || File.Exists(trimmed))
@@ -551,14 +552,15 @@ public static class WindowsAppManager
     public static async Task<AppLaunchResult> LaunchAndFocusAppAsync(
         string executable,
         int timeoutMs = 6_000,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<string>? alsoOpen = null)
     {
         if (string.IsNullOrWhiteSpace(executable))
             return new AppLaunchResult(false, false, null);
 
         var titlesBefore = new Dictionary<IntPtr, string>();
         foreach (var window in ListVisibleWindows()) titlesBefore[window.Handle] = window.Title;
-        if (!LaunchApp(executable))
+        if (!LaunchApp(executable, alsoOpen))
             return new AppLaunchResult(false, false, null);
         if (WebAddress(executable) is not null)
             return await FocusWebPageAsync(titlesBefore, NamedBrowser(executable), Math.Clamp(timeoutMs, 500, 15_000), ct);
@@ -612,8 +614,13 @@ public static class WindowsAppManager
         @"^[a-z][a-z0-9+.-]+:(?://|https?://)",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
 
+    // A page that is a file: its window goes by the page's title, never by the file's name.
+    private static readonly System.Text.RegularExpressions.Regex WebPageFile = new(
+        @"^file:///[^\s""]+\.html?$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
     private static readonly System.Text.RegularExpressions.Regex ProgramThenAddress = new(
-        @"^(?:start\s+(?:""""\s+)?)?(?:""(?<program>[^""]+)""|(?<program>[^""]+?))\s+(?<options>(?:--?[^\s""]+\s+)*)""?(?<address>https?://[^\s""]+)""?$",
+        @"^(?:start\s+(?:""""\s+)?)?(?:""(?<program>[^""]+)""|(?<program>[^""]+?))\s+(?<options>(?:--?[^\s""]+\s+)*)""?(?<address>(?:https?://|file:///)[^\s""]+)""?$",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
 
     /// <summary>
@@ -649,6 +656,7 @@ public static class WindowsAppManager
         var address = target.Trim();
         if (address.StartsWith(edge, StringComparison.OrdinalIgnoreCase)) address = address[edge.Length..].TrimStart('/');
         return address.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || address.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            || WebPageFile.IsMatch(address)
             ? address
             : null;
     }

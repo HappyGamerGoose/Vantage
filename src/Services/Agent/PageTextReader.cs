@@ -152,16 +152,25 @@ internal static class PageTextReader
 
     private const int LoadedPageLength = 200;
     private const int PagePollMs = 200;
+    private const int LoadedPagePollMs = 100;
     private const int ShortPageSettledMs = 1_000;
+
+    // A long article showed 8,558 of its 43,530 characters for 0.8 s before the rest came.
+    private const int YoungPageMs = 3_000;
+    private const int YoungPageSettledMs = 800;
 
     /// <summary>
     /// Whether a page has stopped growing. A short one may be a page that is only
     /// starting to show, so it has to stay the same for a while.
     /// </summary>
-    internal static bool IsSettled(int length, int last, long unchangedMs) =>
+    /// <param name="steadyMs">How long it has been about this long.</param>
+    /// <param name="ageMs">How long ago the page was opened. One just opened can stand still and then go on.</param>
+    internal static bool IsSettled(int length, int last, long unchangedMs, long steadyMs = long.MaxValue, long ageMs = long.MaxValue) =>
         length >= LoadedPageLength
-            ? Math.Abs(length - last) <= length / 50
+            ? IsSteady(length, last) && (ageMs >= YoungPageMs || steadyMs >= YoungPageSettledMs)
             : length >= MinUsableLength && length == last && unchangedMs >= ShortPageSettledMs;
+
+    private static bool IsSteady(int length, int last) => Math.Abs(length - last) <= length / 50;
 
     /// <summary>
     /// Whether to read a page that was just opened once more: a word is missing, and
@@ -177,10 +186,12 @@ internal static class PageTextReader
     /// A browser that has only just started shows its toolbar and no page text for
     /// the first few seconds. False when the time ran out first.
     /// </summary>
-    public static async Task<bool> WaitForPageAsync(IntPtr window, TimeSpan budget, CancellationToken ct)
+    /// <param name="sinceOpened">Runs since the page was asked for.</param>
+    public static async Task<bool> WaitForPageAsync(IntPtr window, TimeSpan budget, CancellationToken ct, System.Diagnostics.Stopwatch? sinceOpened = null)
     {
         var watch = System.Diagnostics.Stopwatch.StartNew();
         var unchanged = System.Diagnostics.Stopwatch.StartNew();
+        var steady = System.Diagnostics.Stopwatch.StartNew();
         var last = 0;
         while (budget - watch.Elapsed is var left && left > TimeSpan.Zero)
         {
@@ -194,9 +205,11 @@ internal static class PageTextReader
                 return false;
             }
             if (length != last) unchanged.Restart();
-            if (IsSettled(length, last, unchanged.ElapsedMilliseconds)) return true;
+            if (!IsSteady(length, last)) steady.Restart();
+            if (IsSettled(length, last, unchanged.ElapsedMilliseconds, steady.ElapsedMilliseconds, sinceOpened?.ElapsedMilliseconds ?? long.MaxValue)) return true;
             last = length;
-            await Task.Delay(PagePollMs, ct);
+            // One that has had its time to load only needs its text handed over.
+            await Task.Delay(sinceOpened?.ElapsedMilliseconds >= YoungPageMs ? LoadedPagePollMs : PagePollMs, ct);
         }
         return false;
     }

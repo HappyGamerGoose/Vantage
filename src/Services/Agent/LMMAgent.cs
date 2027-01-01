@@ -27,6 +27,9 @@ public sealed class LmmAgent
     /// <summary>Set to let the model think before its next reply, where Vantage has turned that off.</summary>
     public bool ThinkOnNextReply { get; set; }
 
+    /// <summary>The next reply needs no thinking. See <see cref="PlainStep"/>.</summary>
+    public bool QuickNextReply { get; set; }
+
     /// <summary>True when the last reply was let think and came back blank at first.</summary>
     public bool LastThoughtInVain { get; private set; }
     public LMMEngine Engine => _engine;
@@ -218,6 +221,7 @@ public sealed class LmmAgent
             Temperature = temperature,
             UseThinking = UseThinking,
             AllowThinking = ThinkOnNextReply,
+            Quick = QuickNextReply,
         };
         var latencyKey = $"{_engine.BaseUrl}|{_engine.Model}";
         var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -238,6 +242,7 @@ public sealed class LmmAgent
                         Temperature = req.Temperature,
                         UseThinking = req.UseThinking,
                         AllowThinking = req.AllowThinking,
+                        Quick = req.Quick,
                     };
                     return _engine.GenerateAsync(copy, token);
                 },
@@ -254,6 +259,7 @@ public sealed class LmmAgent
             LastReplyThinkingTokens = response.ThinkingTokens;
             LastThoughtInVain = response.ThoughtInVain;
             ThinkOnNextReply = false;
+            QuickNextReply = false;
             return response;
         }
         catch (LlmRateLimitException)

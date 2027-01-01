@@ -115,6 +115,9 @@ public sealed class Worker
     private const double LoopBreakTemperature = 0.7;
     private const int DropRepeatsAt = 3;
     private bool _breakLoop;
+
+    // The last step worked and brought nothing that needs weighing up.
+    private bool _plainStepDone;
     private bool _justScrolled;
     private readonly ScrollReach _scrollReach = new();
     private string _lastWindowText = "";
@@ -635,6 +638,8 @@ public sealed class Worker
             _taskContext.RecordFinishedWork($"Saved {_savedPaths.GetValueOrDefault(savedFile, savedFile)} (the window title confirms it)");
             CommonUtils.LogDiagnostic("worker-file-saved", $"turn={_turnCount + 1} file={savedFile}");
         }
+        // A page that has just come up is something to read, however it was opened.
+        if (worldState.ForegroundTitle != _lastForegroundTitle && BrowserPolicy.IsBrowserProcess(worldState.ForegroundProcess)) _plainStepDone = false;
         _lastForegroundTitle = worldState.ForegroundTitle;
         _settingsSeen |= RequiredToolUse.IsSettingsWindow(worldState.ForegroundTitle) || RequiredToolUse.IsSettingsWindow(_aci.LastReadTitle);
         _unsaved = _unsavedWork.Update(worldState.TopVisibleWindows, worldState.ForegroundTitle, _justPutText, savedFile);
@@ -926,6 +931,10 @@ public sealed class Worker
         string plan;
         try
         {
+            // Anything told to the model this turn is there for it to think about.
+            _generator.QuickNextReply = _plainStepDone && !_breakLoop && _endingReason is null && savedFile is null && nothingThere is null
+                && _verificationFeedback.Count == 0 && _noOpStreak == 0 && _sameTargetCount < RepeatedTargetNudgeAt && !_selfCheck.IsCorrecting && _injectionSnippet is null;
+            _plainStepDone = false;
             _generator.ThinkOnNextReply = _breakLoop && _thinking.Allows(_turnCount, _endingReason is not null);
             if (_breakLoop) CommonUtils.LogDiagnostic("worker-stuck-reply", $"turn={_turnCount + 1} thinks={_generator.ThinkOnNextReply}");
             plan = await CommonUtils.CallLlmSafeAsync(
@@ -1080,6 +1089,7 @@ public sealed class Worker
                 $"the model reply could not be used, because {_lastActionProblem}");
         }
         _parseFailStreak = 0;
+        action = LaunchArguments.InOnePiece(action);
         var byHand = ActionRecipes.IsRecipe(action.Action) ? _aci.RecipeGivenUp(action.Action) : null;
         var recipe = action.Action.Trim().ToLowerInvariant();
         _sentDone = recipe == "done";
@@ -2097,6 +2107,7 @@ public sealed class Worker
                         : $"verification did not confirm progress: {verdict.Reason}")
                 : result;
         _taskContext.RecordAction(action.Action, action.Raw, taskResult);
+        _plainStepDone = taskResult.Outcome == ActionOutcome.Success && !userTookOver && PlainStep.Is(action);
         if (!userTookOver)
         {
             if (taskResult.Outcome == ActionOutcome.Failed) _didNothing = taskResult.Description;
